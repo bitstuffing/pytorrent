@@ -103,8 +103,12 @@ class HandshakeHandler:
     def _recv_some(self, s, timeout=2.0, max_bytes=4096):
         try:
             ready, _, _ = select.select([s], [], [], timeout)
-        except (OSError, ValueError):
-            return None
+        except (TypeError, ValueError, OSError):
+            # Support non-selectable stream objects (used in tests).
+            try:
+                return s.recv(max_bytes)
+            except OSError:
+                return None
         if not ready:
             return None
         try:
@@ -210,6 +214,15 @@ class HandshakeHandler:
             decrypted += rc4_in.crypt(chunk)
         return decrypted
 
+    def _mse_read_more_raw(self, s, payload, needed):
+        """Read payload that the peer selected to send in plaintext mode."""
+        while len(payload) < needed:
+            chunk = self._recv_some(s, timeout=3.0)
+            if not chunk:
+                raise RuntimeError("MSE stream closed while reading handshake")
+            payload += chunk
+        return payload
+
     def _find_vc(self, s, rc4_in, timeout=10.0):
         """
         The peer sent ``Yb + PadB`` and PadB length is unknown.  Buffer bytes
@@ -237,7 +250,9 @@ class HandshakeHandler:
                     continue
                 crypto_select = int.from_bytes(decrypted[8:12], "big")
                 pad_d_len = int.from_bytes(decrypted[12:14], "big")
-                if crypto_select & 0xFFFFFFFC:
+                # Unknown bits are reserved for future versions and must be
+                # ignored; only the low two bits select the payload method.
+                if (crypto_select & 0x03) not in (0x01, 0x02):
                     continue
                 if pad_d_len > self.MAX_PAD * 4:
                     continue
@@ -305,14 +320,19 @@ class HandshakeHandler:
             if getattr(config, "LOG_MSE_ERRORS", True):
                 self.console.log(f"[cyan]MSE: synchronized after PadB={padb_len} bytes[/]")
 
-            decrypted = rc4_in.crypt(encrypted)
-            decrypted = self._mse_read_more(s, rc4_in, decrypted, 14)
+            # Only the VC/crypto_select/len(PadD) header is encrypted with the
+            # handshake keys.  The payload that follows uses ENCRYPT2: RC4 for
+            # method 2, plaintext for method 1.  Decrypting a plaintext payload
+            # as RC4 produced a spurious "info_hash in IB does not match" and
+            # rejected otherwise valid peers.
+            header = rc4_in.crypt(encrypted[:14])
+            header = self._mse_read_more(s, rc4_in, header, 14)
 
-            if decrypted[:8] != self.VC:
+            if header[:8] != self.VC:
                 raise RuntimeError("VC mismatch after decrypt")
-            crypto_select = int.from_bytes(decrypted[8:12], "big")
-            pad_d_len = int.from_bytes(decrypted[12:14], "big")
-            pos = 14
+            crypto_select = int.from_bytes(header[8:12], "big")
+            pad_d_len = int.from_bytes(header[12:14], "big")
+            method = crypto_select & 0x03
 
             max_pad_d = self.MAX_PAD * 4
             if pad_d_len > max_pad_d:
@@ -320,28 +340,31 @@ class HandshakeHandler:
                     f"[yellow]PadD={pad_d_len} > {max_pad_d}; falling back to plain[/]"
                 )
                 return None
+            if method not in (0x01, 0x02):
+                raise RuntimeError(f"No supported encryption method: 0x{crypto_select:08x}")
 
-            # IB is the peer's BitTorrent handshake.  In MSE/PE this payload is
-            # not length-prefixed; the first byte is 19 followed by "BitTorrent
-            # protocol" and 48 more bytes.
-            decrypted = self._mse_read_more(s, rc4_in, decrypted, pos + pad_d_len + self.BT_HANDSHAKE_LEN)
-            pos += pad_d_len
+            # IB is the peer's BitTorrent handshake.  It is not length-prefixed:
+            # the first byte is 19, then "BitTorrent protocol" and 48 more bytes.
+            payload = encrypted[14:]
+            if method == 0x02:
+                payload = rc4_in.crypt(payload)
+                payload = self._mse_read_more(
+                    s, rc4_in, payload, pad_d_len + self.BT_HANDSHAKE_LEN
+                )
+            else:
+                payload = self._mse_read_more_raw(
+                    s, payload, pad_d_len + self.BT_HANDSHAKE_LEN
+                )
 
-            ib = decrypted[pos:pos + self.BT_HANDSHAKE_LEN]
-            leftover = decrypted[pos + self.BT_HANDSHAKE_LEN:]
-            pos += self.BT_HANDSHAKE_LEN
+            ib = payload[pad_d_len:pad_d_len + self.BT_HANDSHAKE_LEN]
+            leftover = payload[pad_d_len + self.BT_HANDSHAKE_LEN:]
 
             if len(ib) < 48 or ib[28:48] != info_hash:
                 raise RuntimeError("info_hash in IB does not match")
 
-            if crypto_select & 0x02:
-                pass
-            elif crypto_select & 0x01:
+            if method == 0x01:
                 rc4_in = None
                 rc4_out = None
-                leftover = b""
-            else:
-                raise RuntimeError(f"No supported encryption method: 0x{crypto_select:08x}")
 
             self._inc_stat("mse_ok")
             if getattr(config, "LOG_MSE_ERRORS", True):

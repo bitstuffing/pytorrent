@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import struct
 import sys
 import unittest
 
@@ -13,6 +14,25 @@ from handshakehandler import RC4State  # noqa: E402
 from rich.console import Console  # noqa: E402
 from streaming import parse_range  # noqa: E402
 from torrenthandler import BLOCK_SIZE, PieceManager, TorrentHandler  # noqa: E402
+
+
+class FakeSocket:
+    def __init__(self, chunks):
+        self._buf = b"".join(chunks)
+
+    def settimeout(self, _timeout):
+        return None
+
+    def sendall(self, _data):
+        return None
+
+    def recv(self, n):
+        if not self._buf:
+            return b""
+        out = self._buf[:n]
+        self._buf = self._buf[n:]
+        return out
+
 
 
 class RC4Test(unittest.TestCase):
@@ -29,15 +49,88 @@ class RC4Test(unittest.TestCase):
 
 
 class HandshakeTest(unittest.TestCase):
-    def test_dh_shared_secret_matches(self):
+    def _make_handler(self):
         handler = TorrentHandler.__new__(TorrentHandler)
         handler.console = Console()
+        handler.peer_id = b"-PC0001-123456789012"
+        handler.stats = {"mse_ok": 0, "mse_fail": 0, "plain_ok": 0, "plain_fail": 0}
+        handler.stats_lock = None
+        return handler
+
+    def test_dh_shared_secret_matches(self):
+        handler = self._make_handler()
         alice = handler._dh_private()
         bob = handler._dh_private()
         pa = handler._dh_public(alice)
         pb = handler._dh_public(bob)
         self.assertEqual(handler._dh_shared(alice, pb), handler._dh_shared(bob, pa))
         self.assertEqual(len(handler._dh_shared(alice, pb)), 96)
+
+    def _build_mse_response(self, handler, info_hash, peer_private, crypto_select, pad_d, ib, extra=b""):
+        # Mirror the client's fixed private key by setting it before call.
+        # Compute shared secret and keys from the peer's perspective.
+        # peer_private is the responder's private key (Yb side).
+        # The client private key will be patched to a known value.
+        client_private = 123456789
+        ya = handler._dh_public(client_private)
+        yb = handler._dh_public(peer_private)
+        shared = handler._dh_shared(peer_private, ya)
+
+        req1 = handler._mse_hash(b"req1", shared)
+        req2 = handler._mse_hash(b"req2", info_hash)
+        req3 = handler._mse_hash(b"req3", shared)
+        req2_xor_req3 = bytes(a ^ b for a, b in zip(req2, req3))
+
+        key_a = handler._mse_hash(b"keyA", shared, info_hash)  # client->peer
+        key_b = handler._mse_hash(b"keyB", shared, info_hash)  # peer->client
+        rc4_peer_out = RC4State(key_b)  # encrypts peer->client
+        rc4_peer_in = RC4State(key_a)   # would decrypt client->peer (unused here)
+        rc4_peer_out.discard(1024)
+        rc4_peer_in.discard(1024)
+
+        pad_b = b"P" * 16
+        header = handler.VC + struct.pack(">I", crypto_select) + struct.pack(">H", len(pad_d)) + pad_d
+        payload = ib + extra
+        if crypto_select & 0x02:
+            encrypted = rc4_peer_out.crypt(header) + rc4_peer_out.crypt(payload)
+        else:
+            encrypted = rc4_peer_out.crypt(header) + payload
+
+        # Socket stream seen by client: Yb + PadB + encrypted...
+        stream = yb.to_bytes(handler.KEY_SIZE, "big") + pad_b + encrypted
+        return client_private, stream
+
+    def test_encrypted_handshake_accepts_plaintext_payload_selection(self):
+        handler = self._make_handler()
+        info_hash = b"1" * 20
+        ib = bytes([19]) + b"BitTorrent protocol" + (b"\x00" * 8) + info_hash + (b"P" * 20)
+        client_private, stream = self._build_mse_response(
+            handler, info_hash, peer_private=987654321, crypto_select=0x01, pad_d=b"xx", ib=ib, extra=b"\x15extra"
+        )
+        handler._dh_private = lambda: client_private
+        sock = FakeSocket([stream])
+        result = handler.encrypted_handshake(sock, info_hash)
+        self.assertIsNotNone(result)
+        self.assertIsNone(result["rc4_in"])
+        self.assertIsNone(result["rc4_out"])
+        self.assertEqual(result["peer_bt_handshake"], ib)
+        self.assertEqual(result["leftover"], b"\x15extra")
+
+    def test_encrypted_handshake_accepts_rc4_payload_selection(self):
+        handler = self._make_handler()
+        info_hash = b"2" * 20
+        ib = bytes([19]) + b"BitTorrent protocol" + (b"\x00" * 8) + info_hash + (b"Q" * 20)
+        client_private, stream = self._build_mse_response(
+            handler, info_hash, peer_private=22222222, crypto_select=0x02, pad_d=b"abcd", ib=ib, extra=b"tail"
+        )
+        handler._dh_private = lambda: client_private
+        sock = FakeSocket([stream])
+        result = handler.encrypted_handshake(sock, info_hash)
+        self.assertIsNotNone(result)
+        self.assertIsNotNone(result["rc4_in"])
+        self.assertIsNotNone(result["rc4_out"])
+        self.assertEqual(result["peer_bt_handshake"], ib)
+        self.assertEqual(result["leftover"], b"tail")
 
 
 class ParseRangeTest(unittest.TestCase):
