@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import bencodepy
 import requests
@@ -835,14 +835,14 @@ class TorrentHandler(HandshakeHandler):
             return self._trackers_cache
         trackers = []
         for url in self.torrent_info["trackers"]:
-            if url.startswith("http://") or url.startswith("https://"):
+            if url.startswith(("http://", "https://", "udp://")):
                 trackers.append(url)
         try:
             r = requests.get(config.TRACKERS_URL, timeout=10)
             if r.ok:
                 for line in r.text.splitlines():
                     line = line.strip()
-                    if line.startswith("http://") or line.startswith("https://"):
+                    if line.startswith(("http://", "https://", "udp://")):
                         trackers.append(line)
         except requests.RequestException:
             pass
@@ -856,6 +856,80 @@ class TorrentHandler(HandshakeHandler):
         self._trackers_ts = now
         return out
 
+    def _announce_udp(self, tracker_url, params, numwant):
+        parsed = urlparse(tracker_url)
+        host = parsed.hostname
+        port = parsed.port or 6969
+        if not host:
+            return []
+        addr = (socket.gethostbyname(host), port)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(4)
+        try:
+            # Connect
+            tx = random.randint(0, 0xFFFFFFFF)
+            packet = struct.pack(">QII", 0x41727101980, 0, tx)
+            conn_id = None
+            for _ in range(2):
+                sock.sendto(packet, addr)
+                try:
+                    data, _ = sock.recvfrom(2048)
+                except socket.timeout:
+                    continue
+                if len(data) < 16:
+                    continue
+                action, rtx, conn_id = struct.unpack(">IIQ", data[:16])
+                if action == 0 and rtx == tx:
+                    break
+                conn_id = None
+            if conn_id is None:
+                return []
+
+            # Announce
+            tx = random.randint(0, 0xFFFFFFFF)
+            event_map = {"completed": 1, "started": 2, "stopped": 3}
+            ev = event_map.get(params.get("event"), 0)
+            key = random.randint(0, 0xFFFFFFFF)
+            body = struct.pack(
+                ">QII20s20sQQQIIIiH",
+                conn_id,
+                1,
+                tx,
+                params["info_hash"],
+                params["peer_id"],
+                int(params["downloaded"]),
+                int(params["left"]),
+                int(params["uploaded"]),
+                ev,
+                0,
+                key,
+                int(numwant),
+                int(params["port"]),
+            )
+            for _ in range(2):
+                sock.sendto(body, addr)
+                try:
+                    data, _ = sock.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                if len(data) < 20:
+                    continue
+                action, rtx, interval, leechers, seeders = struct.unpack(">IIIII", data[:20])
+                if action != 1 or rtx != tx:
+                    continue
+                if isinstance(interval, int) and interval > 0:
+                    self._announce_interval = max(60, min(int(interval), 1800))
+                peers = []
+                payload = data[20:]
+                for i in range(0, len(payload) - 5, 6):
+                    ip = ".".join(str(b) for b in payload[i:i + 4])
+                    peer_port = int.from_bytes(payload[i + 4:i + 6], "big")
+                    peers.append((ip, peer_port))
+                return peers
+            return []
+        finally:
+            sock.close()
+
     def announce(self, event="started"):
         # Do NOT pre-quote: requests encodes params itself, and quoting twice
         # corrupts the binary info_hash.
@@ -865,7 +939,7 @@ class TorrentHandler(HandshakeHandler):
         with self.peers_lock:
             alive = sum(1 for p in self.peers.values() if p.alive)
         low_peers = alive < 3
-        numwant = "100" if low_peers else "80"
+        numwant = 100 if low_peers else 80
         if low_peers:
             self.console.log(f"[cyan]Tracker announce: only {alive} active peers, requesting {numwant}[/]")
         params = {
@@ -876,25 +950,28 @@ class TorrentHandler(HandshakeHandler):
             "downloaded": str(downloaded),
             "left": str(left),
             "compact": "1",
-            "numwant": numwant,
+            "numwant": str(numwant),
         }
         if event:
             params["event"] = event
         peers = set()
-        for tracker in self.tracker_list()[:12]:
+        for tracker in self.tracker_list()[:16]:
             try:
-                resp = requests.get(tracker, params=params, timeout=15)
-                if not resp.ok:
-                    continue
-                data = bencodepy.decode(resp.content)
-                peers.update(self._parse_peers(data.get(b"peers")))
-                interval = data.get(b"interval")
-                if isinstance(interval, int) and interval > 0:
-                    # Respect tracker rate limits but keep retrying reasonably often.
-                    self._announce_interval = max(60, min(int(interval), 1800))
-                if peers and len(peers) >= 20:
+                if tracker.startswith("udp://"):
+                    peers.update(self._announce_udp(tracker, params, numwant))
+                else:
+                    resp = requests.get(tracker, params=params, timeout=15)
+                    if not resp.ok:
+                        continue
+                    data = bencodepy.decode(resp.content)
+                    peers.update(self._parse_peers(data.get(b"peers")))
+                    interval = data.get(b"interval")
+                    if isinstance(interval, int) and interval > 0:
+                        # Respect tracker rate limits but keep retrying reasonably often.
+                        self._announce_interval = max(60, min(int(interval), 1800))
+                if len(peers) >= 50:
                     break
-            except (requests.RequestException, ValueError):
+            except Exception:
                 continue
         return list(peers)
 

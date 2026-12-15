@@ -18,7 +18,7 @@ The project started as a small learning experiment and has been rebuilt into a r
 - **Peer wire protocol (BEP-3)**: handshake, bitfield, have, interested/not-interested, choke/unchoke, request/piece, and basic seeding of completed pieces.
 - **Pipelined block requests** per peer, with a larger in-flight window during endgame.
 - **Peer discovery**:
-  - HTTP trackers (from the `.torrent` announce/announce-list, plus a configurable tracker list).
+  - HTTP(S) and UDP trackers (from the `.torrent` announce/announce-list, plus a configurable tracker list).
   - DHT (BEP-5) over UDP for peer discovery.
   - Local Service Discovery (BEP-14) over multicast on the local network.
   - Peer Exchange (PEX, BEP-10/BEP-11 `ut_pex`) when peers support the extension protocol.
@@ -37,7 +37,7 @@ The project started as a small learning experiment and has been rebuilt into a r
 | **BEP-11 (PEX / `ut_pex`)** | Exchanges known peer addresses with compatible peers to discover more swarm members. |
 | **BEP-14 (Local Service Discovery)** | Multicast announces on the LAN to discover peers running the same torrent locally. |
 | **MSE/PE (Message Stream Encryption / Protocol Encryption)** | Obfuscates/encrypts the peer stream for outgoing connections. Implemented with stdlib crypto primitives (SHA-1, RC4, DH 768-bit MODP, MSE prime). |
-| **HTTP tracker announce** | Announces to HTTP trackers and parses compact/non-compact peer lists. |
+| **HTTP/UDP tracker announce** | Announces to HTTP(S) and UDP trackers (BEP-15 style) and parses compact/non-compact peer lists. |
 | **HTTP Range (streaming layer)** | Serves torrent data over HTTP with `Range` support so media players can seek. |
 
 ## Project Layout
@@ -112,7 +112,7 @@ Main options in `config.py`:
 
 ## Limitations
 
-- HTTP trackers only (no UDP tracker protocol yet).
+- UDP tracker support is best-effort (compact IPv4 peers; no scrape/auth extensions).
 - DHT/LSD/PEX are best-effort and cannot recover a dead or firewalled swarm.
 - No magnet-link metadata download yet (`.torrent` file required).
 - MSE/PE is best-effort; many peers fall back to plain. Incoming connections accept plain handshakes.
