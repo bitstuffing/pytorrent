@@ -1,9 +1,124 @@
 # PyTorrent
 
-Pure python library to manage torrent streams in other projects (like a library).
+A pure-Python BitTorrent engine designed to be embedded into other Python programs.
 
-Currently there is a main with an example.torrent to download and test it (by console)
+The project started as a small learning experiment and has been rebuilt into a reusable engine with piece management, peer wire protocol handling, peer discovery, and an HTTP Range streaming layer. It uses only Python and a small set of dependencies (`bencodepy`, `requests`, `rich`).
 
-# License
+## Goals
 
-GPLv3 developed by @bitstuffing with love, just for learning this amazing protocol.
+- Provide a BitTorrent engine that can be integrated into other Python applications.
+- Keep the implementation readable and easy to modify.
+- Prefer pure-Python components where practical (including the MSE/PE crypto path).
+
+## What It Provides
+
+- **Torrent parsing** from `.torrent` files (single-file and multi-file torrents).
+- **Piece/block engine** with SHA-1 verification, resume via `download.progress`, and contiguous file writes in the download directory.
+- **Seek-aware downloading**: `PieceManager.set_cursor_for_byte(...)` prioritizes pieces around a byte offset. This is used by the HTTP streaming server so seeks download the requested region first.
+- **Peer wire protocol (BEP-3)**: handshake, bitfield, have, interested/not-interested, choke/unchoke, request/piece, and basic seeding of completed pieces.
+- **Pipelined block requests** per peer, with a larger in-flight window during endgame.
+- **Peer discovery**:
+  - HTTP trackers (from the `.torrent` announce/announce-list, plus a configurable tracker list).
+  - DHT (BEP-5) over UDP for peer discovery.
+  - Local Service Discovery (BEP-14) over multicast on the local network.
+  - Peer Exchange (PEX, BEP-10/BEP-11 `ut_pex`) when peers support the extension protocol.
+- **Incoming peer connections** (plain BitTorrent handshake) on a configurable TCP port range.
+- **Message Stream Encryption / Protocol Encryption (MSE/PE)** for outgoing connections (Diffie-Hellman 768-bit + RC4, pure Python), with fallback to the plain handshake.
+- **HTTP Range streaming server** (`streaming.py`) that exposes torrent files as seekable HTTP endpoints for players such as `ffmpeg` or VLC.
+- **Simple CLI** for download-only mode or local HTTP streaming.
+
+## Supported Protocols (Brief)
+
+| Protocol | Role in this project |
+|---|---|
+| **BEP-3 (BitTorrent wire protocol)** | Core peer communication: handshakes, piece/block exchange, choke/unchoke state, bitfields and haves. |
+| **BEP-5 (DHT)** | UDP distributed hash table used to find peers without relying only on trackers. The implementation is a minimal, best-effort discovery node. |
+| **BEP-10 (Extension protocol)** | Negotiates peer extensions after the handshake (`ut_pex` is advertised/supported when enabled). |
+| **BEP-11 (PEX / `ut_pex`)** | Exchanges known peer addresses with compatible peers to discover more swarm members. |
+| **BEP-14 (Local Service Discovery)** | Multicast announces on the LAN to discover peers running the same torrent locally. |
+| **MSE/PE (Message Stream Encryption / Protocol Encryption)** | Obfuscates/encrypts the peer stream for outgoing connections. Implemented with stdlib crypto primitives (SHA-1, RC4, DH 768-bit MODP, MSE prime). |
+| **HTTP tracker announce** | Announces to HTTP trackers and parses compact/non-compact peer lists. |
+| **HTTP Range (streaming layer)** | Serves torrent data over HTTP with `Range` support so media players can seek. |
+
+## Project Layout
+
+- `torrenthandler.py` — main engine: `PieceManager`, `PeerConnection`, `TorrentHandler`, and CLI entry point.
+- `handshakehandler.py` — plain handshake and MSE/PE handshake implementation.
+- `dht.py` — minimal BEP-5 DHT node for peer discovery.
+- `lsd.py` — BEP-14 Local Service Discovery.
+- `streaming.py` — HTTP Range server for seekable file streaming.
+- `config.py` — runtime configuration (ports, limits, discovery toggles, timeouts).
+- `tests/` — unit and end-to-end tests (local tracker/peer simulation).
+
+## Installation
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+## Usage
+
+### Stream over HTTP (Range)
+
+```bash
+.venv/bin/python torrenthandler.py example.torrent --port 8000
+# Then open:
+# http://127.0.0.1:8000/        (selected file)
+# http://127.0.0.1:8000/status  (engine status)
+# http://127.0.0.1:8000/0       (file by index)
+```
+
+### Download only
+
+```bash
+.venv/bin/python torrenthandler.py example.torrent --download
+```
+
+### Programmatic usage (integration)
+
+```python
+from torrenthandler import TorrentHandler
+from streaming import TorrentStreamServer
+
+handler = TorrentHandler("example.torrent")
+handler.start()
+
+# Optional: expose the selected file as a seekable HTTP stream.
+server = TorrentStreamServer(handler, port=8000).start()
+print(server.url())
+
+# Read bytes directly from the engine (blocks until data is available).
+data = handler.read_global_range(start=0, end=1024 * 1024)
+```
+
+## Configuration
+
+Main options in `config.py`:
+
+- `DOWNLOAD_PATH`, `TORRENT_PORT_RANGE`
+- `ENABLE_DHT`, `ENABLE_LSD`, `ENABLE_PEX`, `ENABLE_ENCRYPTED`, `ENABLE_PLAIN`
+- `REQUEST_BATCH`, `MAX_INFLIGHT`, `MAX_INFLIGHT_ENDGAME`, `PIECE_WINDOW`
+- `PEER_IDLE_DROP`, `MAX_TIMEOUT_PER_CONNECTION`
+- `STREAM_CHUNK_SIZE`, `STREAM_READ_TIMEOUT`, `STREAM_PREBUFFER_TIMEOUT`
+- `DHT_BOOTSTRAP`, `LSD_GROUP`, `LSD_PORT`, `TRACKERS_URL`
+
+## Tests
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
+.venv/bin/python tests/e2e_pure.py
+```
+
+## Limitations
+
+- HTTP trackers only (no UDP tracker protocol yet).
+- DHT/LSD/PEX are best-effort and cannot recover a dead or firewalled swarm.
+- No magnet-link metadata download yet (`.torrent` file required).
+- MSE/PE is best-effort; many peers fall back to plain. Incoming connections accept plain handshakes.
+- No uTP (BEP-29); TCP peers only.
+- Learning/integration project; not hardened for production use.
+
+## License
+
+GPLv3.

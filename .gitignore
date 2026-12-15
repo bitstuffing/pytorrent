@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+pip-wheel-metadata/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Project runtime artifacts
+downloads/
+*.progress
+*.part
+*.tmp
+
+# Torrent / BitTorrent data (never source)
+*.torrent
+*.magnet
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local temp/test artifacts
+*.log
+.tmp/
+tmp/
+
+# Local e2e artifacts
+.e2e/
