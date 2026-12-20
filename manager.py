@@ -344,6 +344,8 @@ class TorrentManager:
             return "Seeding"
         if handler.stop_event.is_set():
             return "Paused"
+        if getattr(handler, "metadata_pending", False):
+            return "Fetching metadata"
         return "Downloading"
 
     def status_snapshot(self):
@@ -372,7 +374,7 @@ class TorrentManager:
             total_upload_rate += entry["upload_rate"]
             total_downloaded += entry["downloaded"]
             total_uploaded += int(getattr(handler, "_uploaded_bytes", 0) or 0)
-            if state in ("Downloading", "Seeding"):
+            if state in ("Downloading", "Seeding", "Fetching metadata"):
                 active += 1
         elapsed = (
             max(0.0, monotonic() - started_at)

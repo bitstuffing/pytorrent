@@ -12,6 +12,12 @@ Multi-torrent release: live settings, global and per-torrent rate limits, config
 - **eMule-like terminal dashboard**: compact per-download rows with progress bars, global rates, selectable details, and a settings panel, while preserving the existing `Dashboard` API (`set_status_provider`, `log`, `print`, `refresh`, `start`, `stop`, `render`).
 - **Interactive commands**: `quit`, `toggle_details`, `toggle_settings`, `select_next`, `select_prev`, `pause`, `resume`, `remove`, `set_download_rate`, `set_upload_rate`, `set_max_connections`, and `set_starved_interval` via `set_command_handler()` / `handle_key()`.
 - **CLI flags**: `--settings PATH`, `--download-rate KBPS`, `--upload-rate KBPS`, `--max-connections N`, `--starved-interval SECONDS`, `--numwant N`, `--starved-numwant N`, `--save-settings`, `--download`, `--port N`, and `--file INDEX`. Multiple torrent paths are accepted in one invocation.
+- **Magnet link support**:
+  - magnet URI parsing (`magnet.py`): `xt` with `urn:btih:` (40-character hex or 32-character base32 info hash), `dn` display name, and repeated `tr` trackers; unknown parameters are ignored.
+  - BEP-9 metadata exchange (`metadata.py`): `ut_metadata` over the BEP-10 extension handshake (`request`/`data`/`reject`), 16 KiB metadata pieces, SHA-1 verification against the info hash, and decoding of `info` into a normal torrent.
+  - `TorrentHandler`, `TorrentManager`, and the CLI accept magnet URIs anywhere a `.torrent` path is accepted, including mixed positional arguments. While metadata is unknown the state is `Fetching metadata` and download waits; once metadata arrives storage/pieces initialize and the download continues normally.
+  - Dashboard (`ui.py`) renders the `Fetching metadata` state with its own style, shows `--` for an unknown size and `-` for unknown pieces instead of `0 B`/`0/0`, and displays the magnet display name or info hash until the real name is available.
+  - Unit tests for magnet parsing (`tests/test_units.py`).
 
 ### Changed
 - **`PeerConnection`** accepts optional `settings`, `download_limiter`, and `upload_limiter`. Piece payloads are charged to the limiters after reception and before transmission; handshakes and keepalives are not rate limited. Request batches and in-flight windows follow settings when provided.
@@ -25,7 +31,7 @@ Multi-torrent release: live settings, global and per-torrent rate limits, config
 ### Known limitations
 - UDP tracker support is best-effort (compact IPv4 peers; no scrape/auth extensions).
 - DHT/LSD/PEX are best-effort and cannot recover a dead or firewalled swarm.
-- No magnet metadata download (`.torrent` file required).
+- Magnet metadata fetch requires a reachable peer supporting BEP-9 `ut_metadata`; magnet links without `tr` trackers depend on DHT.
 - MSE/PE is best-effort; incoming connections are plain only.
 - No uTP (BEP-29); TCP only.
 - Learning/integration project; not production-hardened.

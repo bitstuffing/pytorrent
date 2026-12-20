@@ -1,5 +1,6 @@
 """Unit tests for the pure-Python pieces (no network)."""
 
+import base64
 import hashlib
 import io
 import os
@@ -33,6 +34,19 @@ from torrenthandler import (  # noqa: E402
     _make_command_handler,
 )
 from trackerclient import parse_peers  # noqa: E402
+from ui import (  # noqa: E402
+    Dashboard,
+    _display_pieces,
+    _display_size,
+    _is_fetching_metadata,
+    _state_style,
+    format_bytes,
+)
+
+try:  # magnet.py is provided by the engine worker; skip when absent.
+    import magnet  # noqa: E402
+except ImportError:  # pragma: no cover - depends on integration state
+    magnet = None
 
 
 class FakeSocket:
@@ -745,6 +759,222 @@ class TorrentManagerTest(unittest.TestCase):
                     self.assertFalse(manager.wait(timeout=0.1))
                 finally:
                     manager.stop()
+
+
+def _magnet_value(parsed, names):
+    for name in names:
+        if isinstance(parsed, dict):
+            if name in parsed:
+                return parsed[name]
+        elif hasattr(parsed, name):
+            return getattr(parsed, name)
+    raise AssertionError(f"missing any of {names!r} in {parsed!r}")
+
+
+def _magnet_hash_hex(parsed):
+    value = _magnet_value(
+        parsed, ("info_hash", "infohash", "info_hash_hex", "hash", "xt")
+    )
+    if isinstance(value, str):
+        value = value.strip()
+        if value.lower().startswith("urn:btih:"):
+            value = value.split(":", 2)[2]
+        return value.lower()
+    return bytes(value).hex()
+
+
+def _magnet_name(parsed):
+    return _magnet_value(parsed, ("name", "display_name", "dn", "title"))
+
+
+def _magnet_trackers(parsed):
+    return list(
+        _magnet_value(
+            parsed,
+            ("trackers", "tracker_urls", "tr", "announce", "announces", "announce_list"),
+        )
+    )
+
+
+def _find_magnet_parser():
+    if magnet is None:
+        return None
+    for name in (
+        "parse_magnet",
+        "parse_magnet_uri",
+        "parse_magnet_link",
+        "parse",
+        "parse_uri",
+    ):
+        candidate = getattr(magnet, name, None)
+        if callable(candidate):
+            return candidate
+    link_class = getattr(magnet, "MagnetLink", None)
+    if link_class is not None:
+        for name in ("parse", "from_uri", "from_magnet"):
+            candidate = getattr(link_class, name, None)
+            if callable(candidate):
+                return candidate
+        if callable(link_class):
+            return link_class
+    return None
+
+
+_PARSE_MAGNET = _find_magnet_parser()
+
+
+@unittest.skipIf(_PARSE_MAGNET is None, "magnet.py parser not available in this worktree")
+class MagnetParsingTest(unittest.TestCase):
+    INFO_HEX = "0123456789abcdef0123456789abcdef01234567"
+
+    def test_hex_xt_name_and_repeated_trackers(self):
+        uri = (
+            f"magnet:?xt=urn:btih:{self.INFO_HEX}"
+            "&dn=Example%20File"
+            "&tr=udp%3A%2F%2Ftracker.one%3A80%2Fannounce"
+            "&tr=http%3A%2F%2Ftracker.two%2Fannounce"
+        )
+        parsed = _PARSE_MAGNET(uri)
+        self.assertEqual(_magnet_hash_hex(parsed), self.INFO_HEX)
+        self.assertEqual(_magnet_name(parsed), "Example File")
+        self.assertEqual(
+            _magnet_trackers(parsed),
+            [
+                "udp://tracker.one:80/announce",
+                "http://tracker.two/announce",
+            ],
+        )
+
+    def test_base32_xt(self):
+        base32 = base64.b32encode(bytes.fromhex(self.INFO_HEX)).decode("ascii")
+        self.assertEqual(len(base32), 32)
+        parsed = _PARSE_MAGNET(f"magnet:?xt=urn:btih:{base32}")
+        self.assertEqual(_magnet_hash_hex(parsed), self.INFO_HEX)
+
+    def test_unknown_parameters_are_ignored(self):
+        uri = (
+            f"magnet:?xt=urn:btih:{self.INFO_HEX}"
+            "&dn=Mixed%2BName"
+            "&xl=12345&foo=bar&so=0-1-2"
+            "&tr=udp%3A%2F%2Ftracker.example%3A6969%2Fannounce"
+        )
+        parsed = _PARSE_MAGNET(uri)
+        self.assertEqual(_magnet_hash_hex(parsed), self.INFO_HEX)
+        self.assertEqual(_magnet_name(parsed), "Mixed+Name")
+        self.assertEqual(
+            _magnet_trackers(parsed),
+            ["udp://tracker.example:6969/announce"],
+        )
+
+
+class DashboardMetadataStateTest(unittest.TestCase):
+    @staticmethod
+    def _snapshot(**overrides):
+        entry = {
+            "id": "magnet-1",
+            "name": "0123456789abcdef0123456789abcdef01234567",
+            "state": "Fetching metadata",
+            "progress": 0.0,
+            "downloaded": 0,
+            "size": 0,
+            "download_rate": 0,
+            "upload_rate": 0,
+            "peers": 0,
+            "eta_seconds": None,
+            "pieces": "0/0",
+            "mse": None,
+            "plain": None,
+            "error": None,
+            "selected": True,
+        }
+        entry.update(overrides)
+        return {
+            "schema": 1,
+            "global": {
+                "download_rate": 0,
+                "upload_rate": 0,
+                "downloaded": 0,
+                "uploaded": 0,
+                "active": 1,
+                "total": 1,
+                "elapsed_seconds": 0.0,
+            },
+            "downloads": [entry],
+            "settings": {},
+            "selected_id": entry["id"],
+        }
+
+    @staticmethod
+    def _render(snapshot, show_details=True):
+        dashboard = Dashboard()
+        dashboard._show_details = show_details
+        dashboard.set_status_provider(lambda: snapshot)
+        stream = io.StringIO()
+        console = Console(file=stream, width=200, color_system=None, force_terminal=False)
+        console.print(dashboard.render())
+        return stream.getvalue()
+
+    def test_metadata_state_helpers(self):
+        self.assertTrue(_is_fetching_metadata("Fetching metadata"))
+        self.assertTrue(_is_fetching_metadata("fetching metadata"))
+        self.assertFalse(_is_fetching_metadata("Downloading"))
+        self.assertFalse(_is_fetching_metadata(None))
+        self.assertEqual(_state_style("Fetching metadata"), "magenta")
+        self.assertEqual(_state_style("fetching metadata"), "magenta")
+        self.assertEqual(_state_style("Downloading"), "green")
+        self.assertEqual(_state_style("Unknown"), "")
+
+        self.assertEqual(
+            _display_size({"state": "Fetching metadata", "size": 0}), "--"
+        )
+        self.assertEqual(
+            _display_size({"state": "Fetching metadata", "size": None}), "--"
+        )
+        self.assertEqual(
+            _display_size({"state": "Fetching metadata", "size": 2048}),
+            "2.0 KiB",
+        )
+        self.assertEqual(_display_size({"state": "Downloading", "size": 0}), "0 B")
+        self.assertEqual(
+            _display_pieces({"state": "Fetching metadata", "pieces": "0/0"}), "-"
+        )
+        self.assertEqual(
+            _display_pieces({"state": "Fetching metadata", "pieces": None}), "-"
+        )
+        self.assertEqual(
+            _display_pieces({"state": "Fetching metadata", "pieces": "2/3"}),
+            "2/3",
+        )
+        self.assertEqual(_display_pieces({"state": "Downloading", "pieces": "0/0"}), "0/0")
+        self.assertEqual(format_bytes(0), "0 B")
+
+    def test_dashboard_renders_fetching_metadata_snapshot(self):
+        output = self._render(self._snapshot())
+        self.assertIn("Fetching metadata", output)
+        self.assertIn("0123456789abcdef0123456789abcdef01234567"[:31], output)
+        self.assertNotIn("0/0", output)
+        self.assertIn("--", output)
+
+    def test_dashboard_uses_display_name_for_magnet(self):
+        output = self._render(self._snapshot(name="ubuntu-iso", size=4096, pieces="0/0"))
+        self.assertIn("Fetching metadata", output)
+        self.assertIn("ubuntu-iso", output)
+        self.assertIn("--", output)
+
+    def test_dashboard_renders_normal_download_unchanged(self):
+        output = self._render(
+            self._snapshot(
+                name="payload.bin",
+                state="Downloading",
+                size=4096,
+                pieces="1/4",
+            )
+        )
+        self.assertIn("payload.bin", output)
+        self.assertIn("Downloading", output)
+        self.assertIn("4.0 KiB", output)
+        self.assertIn("1/4", output)
+        self.assertNotIn("Fetching metadata", output)
 
 
 if __name__ == "__main__":

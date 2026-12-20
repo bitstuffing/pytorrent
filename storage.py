@@ -15,6 +15,57 @@ def decode(value):
     return value
 
 
+def parse_info_dict(info, trackers=None, info_hash=None):
+    """Build the engine's metadata dictionary from a decoded ``info`` dict."""
+    if not isinstance(info, dict):
+        raise ValueError("torrent info must be a dictionary")
+
+    name = decode(info.get(b"name.utf-8") or info.get(b"name") or b"")
+    pieces = info.get(b"pieces")
+    piece_length = info.get(b"piece length")
+    if not isinstance(pieces, bytes) or len(pieces) % 20 != 0:
+        raise ValueError("torrent info has invalid piece hashes")
+    if not isinstance(piece_length, int) or piece_length <= 0:
+        raise ValueError("torrent info has an invalid piece length")
+    if info_hash is None:
+        info_hash = hashlib.sha1(bencodepy.encode(info)).digest()
+
+    files = []
+    offset = 0
+    if b"files" in info:
+        for entry in info[b"files"]:
+            if not isinstance(entry, dict):
+                raise ValueError("torrent file entry must be a dictionary")
+            path = "/".join(decode(part) for part in entry[b"path"])
+            length = entry[b"length"]
+            if not isinstance(length, int) or length < 0:
+                raise ValueError("torrent file has an invalid length")
+            files.append({"path": path, "length": length, "offset": offset})
+            offset += length
+    else:
+        length = info[b"length"]
+        if not isinstance(length, int) or length < 0:
+            raise ValueError("torrent has an invalid length")
+        files.append({"path": name, "length": length, "offset": 0})
+        offset = length
+
+    tracker_list = []
+    for tracker in trackers or []:
+        tracker = decode(tracker)
+        if tracker:
+            tracker_list.append(tracker)
+
+    return {
+        "name": name,
+        "pieces": pieces,
+        "piece_length": piece_length,
+        "files": files,
+        "info_hash": info_hash,
+        "length": offset,
+        "trackers": tracker_list,
+    }
+
+
 def parse_torrent(torrent_path):
     """Parse a .torrent file into the engine's metadata dictionary."""
     with open(torrent_path, "rb") as f:
@@ -22,23 +73,6 @@ def parse_torrent(torrent_path):
 
     info = torrent_data[b"info"]
     info_hash = hashlib.sha1(bencodepy.encode(info)).digest()
-
-    name = decode(info.get(b"name.utf-8") or info[b"name"])
-    pieces = info[b"pieces"]
-    piece_length = info[b"piece length"]
-
-    files = []
-    offset = 0
-    if b"files" in info:
-        for entry in info[b"files"]:
-            path = "/".join(decode(part) for part in entry[b"path"])
-            length = entry[b"length"]
-            files.append({"path": path, "length": length, "offset": offset})
-            offset += length
-    else:
-        length = info[b"length"]
-        files.append({"path": name, "length": length, "offset": 0})
-        offset = length
 
     trackers = []
     if b"announce" in torrent_data:
@@ -48,15 +82,7 @@ def parse_torrent(torrent_path):
             for tracker in tier:
                 trackers.append(decode(tracker))
 
-    return {
-        "name": name,
-        "pieces": pieces,
-        "piece_length": piece_length,
-        "files": files,
-        "info_hash": info_hash,
-        "length": offset,
-        "trackers": trackers,
-    }
+    return parse_info_dict(info, trackers=trackers, info_hash=info_hash)
 
 
 class TorrentStorage:

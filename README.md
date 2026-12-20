@@ -2,7 +2,7 @@
 
 A pure-Python BitTorrent engine designed to be embedded into other Python programs.
 
-The project started as a small learning experiment and has been rebuilt into a reusable engine with piece management, peer wire protocol handling, peer discovery, live settings, global and per-torrent rate limits, a multi-torrent manager, and an HTTP Range streaming layer. It uses only Python and a small set of dependencies (`bencodepy`, `requests`, `rich`).
+The project started as a small learning experiment and has been rebuilt into a reusable engine with piece management, peer wire protocol handling, peer discovery, live settings, global and per-torrent rate limits, a multi-torrent manager, magnet-link metadata exchange, and an HTTP Range streaming layer. It uses only Python and a small set of dependencies (`bencodepy`, `requests`, `rich`).
 
 ## Goals
 
@@ -18,7 +18,8 @@ The project started as a small learning experiment and has been rebuilt into a r
 - **Live settings**: `Settings` holds rates, connection limits, announce tuning, discovery toggles, paths, streaming, and seeding options. Values can be changed at runtime through the manager.
 - **Global and per-torrent rate limits**: a thread-safe token-bucket `RateLimiter` is used for download and upload bytes. A rate of `0` means unlimited.
 - **eMule-like terminal UI**: the Rich dashboard shows one compact row per download with a progress bar, global rates, selected-torrent details, and a settings panel.
-- **Torrent parsing** from `.torrent` files (single-file and multi-file torrents).
+- **Torrent parsing** from `.torrent` files (single-file and multi-file torrents) and **magnet links** (`magnet:?xt=urn:btih:...`).
+- **Magnet metadata exchange (BEP-9)**: fetches the `info` dictionary from peers over the extension protocol (`ut_metadata`), verifies its SHA-1 against the info hash, and then downloads normally.
 - **Piece/block engine** with SHA-1 verification, resume via `download.progress`, and contiguous file writes in the download directory.
 - **Seek-aware downloading**: `PieceManager.set_cursor_for_byte(...)` prioritizes pieces around a byte offset. The HTTP streaming server uses this so seeks download the requested region first.
 - **Peer wire protocol (BEP-3)**: handshake, bitfield, have, interested/not-interested, choke/unchoke, request/piece, and basic seeding of completed pieces.
@@ -49,6 +50,7 @@ The engine is organized as a small set of cooperating layers:
 | Trackers | `trackerclient.py` | HTTP(S) and UDP announces plus peer-list parsing. |
 | Peer session | `peerconnection.py` | One BEP-3 wire-protocol session, including BEP-10/BEP-11 helpers and rate-limit hooks. |
 | Discovery | `dht.py`, `lsd.py` | Best-effort DHT and local peer discovery; peers arrive through a callback. |
+| Magnet links | `magnet.py`, `metadata.py` | Magnet URI parsing and BEP-9 `ut_metadata` exchange to fetch torrent metadata from peers. |
 | Streaming | `streaming.py` | HTTP Range server for seekable media playback. |
 | Presentation | `ui.py` | Rich terminal dashboard (compact download rows, details, settings, logs). |
 | Coordination | `manager.py` | `TorrentManager` for multiple torrents, queueing, shared limiters, and status snapshots. |
@@ -61,8 +63,9 @@ Lower layers do not import the UI. `TorrentHandler` remains the public single-to
 | Protocol | Role in this project |
 |---|---|
 | **BEP-3 (BitTorrent wire protocol)** | Core peer communication: handshakes, piece/block exchange, choke/unchoke state, bitfields and haves. |
+| **BEP-9 (Metadata exchange)** | Magnet links start from an info hash only; the engine requests the `info` dictionary from peers via `ut_metadata`, checks its SHA-1, and then behaves like a normal torrent. |
 | **BEP-5 (DHT)** | UDP distributed hash table used to find peers without relying only on trackers. The implementation is a minimal, best-effort discovery node. |
-| **BEP-10 (Extension protocol)** | Negotiates peer extensions after the handshake (`ut_pex` is advertised/supported when enabled). |
+| **BEP-10 (Extension protocol)** | Negotiates peer extensions after the handshake (`ut_pex` and `ut_metadata` are advertised/supported when enabled). |
 | **BEP-11 (PEX / `ut_pex`)** | Exchanges known peer addresses with compatible peers to discover more swarm members. |
 | **BEP-14 (Local Service Discovery)** | Multicast announces on the LAN to discover peers running the same torrent locally. |
 | **BEP-15 (UDP tracker)** | Best-effort UDP connect/announce requests with compact IPv4 peer lists. |
@@ -83,6 +86,8 @@ Lower layers do not import the UI. `TorrentHandler` remains the public single-to
 - `handshakehandler.py` — plain handshake and MSE/PE handshake implementation.
 - `dht.py` — minimal BEP-5 DHT node for peer discovery.
 - `lsd.py` — BEP-14 Local Service Discovery.
+- `magnet.py` — magnet URI parsing (`xt`, `dn`, `tr`; hex and base32 info hashes).
+- `metadata.py` — BEP-9 `ut_metadata` exchange for fetching torrent metadata from peers.
 - `streaming.py` — HTTP Range server for seekable file streaming.
 - `ui.py` — Rich terminal dashboard used by the CLI.
 - `config.py` — built-in defaults for ports, limits, discovery toggles, and timeouts.
@@ -103,7 +108,26 @@ python3 -m venv .venv
 .venv/bin/python torrenthandler.py one.torrent two.torrent three.torrent
 ```
 
-Each torrent gets its own row in the dashboard. Extra torrents wait in the queue when `max_active_downloads` is reached.
+Each torrent gets its own row in the dashboard. Extra torrents wait in the queue when `max_active_downloads` is reached. Positional arguments can be `.torrent` paths or magnet URIs, in any mix.
+
+### Magnet links
+
+Magnet URIs are accepted anywhere a `.torrent` source is accepted:
+
+```bash
+.venv/bin/python torrenthandler.py \
+  "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=example&tr=udp%3A%2F%2Ftracker.example%3A80%2Fannounce" \
+  other.torrent
+```
+
+While the info hash is known but the torrent metadata has not arrived yet, the handler state is `Fetching metadata`. Trackers from the magnet link (plus DHT when enabled) are used to find peers, and the metadata is requested from peers that support BEP-9 `ut_metadata`. Until the metadata arrives, size, downloaded bytes, and piece counts remain zero and the dashboard shows `--` for the unknown size and `-` for pieces. Once metadata arrives it is verified against the info hash, the torrent is initialized, and the download continues normally (resume, streaming, and seeding all work as for `.torrent` files).
+
+Supported magnet parameters:
+
+- `xt` with `urn:btih:` followed by a 40-character hex or 32-character base32 info hash;
+- `dn` (display name; used until the torrent metadata provides the real name);
+- `tr` (tracker URL; may be repeated);
+- unknown parameters are ignored safely.
 
 ### Stream over HTTP (Range)
 
@@ -174,6 +198,20 @@ print(server.url())
 data = handler.read_global_range(start=0, end=1024 * 1024)
 ```
 
+Magnet links use the same entry points:
+
+```python
+from torrenthandler import TorrentHandler
+
+handler = TorrentHandler(
+    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+    "&dn=example&tr=udp%3A%2F%2Ftracker.example%3A80%2Fannounce"
+)
+handler.start()
+# handler.status_snapshot()["downloads"][0]["state"] is "Fetching metadata"
+# until the torrent metadata has been fetched from peers.
+```
+
 ### Programmatic usage (multi-torrent manager)
 
 ```python
@@ -181,6 +219,9 @@ from manager import TorrentManager
 
 manager = TorrentManager()
 download_id = manager.add("example.torrent", paused=False)
+magnet_id = manager.add(
+    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+)
 manager.start()
 
 snapshot = manager.status_snapshot()
@@ -190,6 +231,8 @@ manager.save_settings()
 manager.wait()
 manager.stop()
 ```
+
+`TorrentManager.add()` accepts `.torrent` paths and magnet URIs alike; the UI and streaming layers work with either source once metadata is available.
 
 `TorrentManager.status_snapshot()` returns the stable UI schema:
 
@@ -216,6 +259,8 @@ manager.stop()
 ```
 
 `Dashboard.set_status_provider(provider)` accepts either a Rich renderable or this dictionary. Interactive commands (`pause`, `resume`, `remove`, `set_download_rate`, `set_upload_rate`, `set_max_connections`, `set_starved_interval`, and selection/navigation commands) are delivered through `set_command_handler(handler)`; non-interactive runs simply do not receive key input.
+
+For magnet links, the snapshot entry starts with `"state": "Fetching metadata"`; `name` is the `dn` value when present or the info hash until the metadata resolves, and `size`/`pieces` remain `0`/`0/0` until known. The dashboard renders that state cleanly (`--` for the unknown size, `-` for pieces), and the entry switches to the normal states once metadata has been fetched.
 
 ## Settings
 
@@ -283,7 +328,7 @@ manager.stop()
 
 - UDP tracker support is best-effort (compact IPv4 peers; no scrape/auth extensions).
 - DHT/LSD/PEX are best-effort and cannot recover a dead or firewalled swarm.
-- No magnet-link metadata download yet (`.torrent` file required).
+- Magnet metadata fetching requires at least one reachable peer that supports BEP-9 `ut_metadata`; links without `tr` parameters rely on DHT (enable DHT) to find peers.
 - MSE/PE is best-effort; many peers fall back to plain. Incoming connections accept plain handshakes.
 - No uTP (BEP-29); TCP peers only.
 - Learning/integration project; not hardened for production use.

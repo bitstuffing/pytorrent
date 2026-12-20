@@ -103,6 +103,7 @@ class _StreamRequestHandler(BaseHTTPRequestHandler):
 
     def _resolve(self):
         app = self.app
+        app._sync_files()
         path = unquote(urlparse(self.path).path)
         if path in ("", "/", "/index"):
             return None
@@ -259,10 +260,23 @@ class TorrentStreamServer:
             port if port is not None
             else int(_setting(handler, "server_port", config.SERVER_PORT))
         )
-        self.files = handler.torrent_info["files"]
-        self.file_index = self._pick_file(file_index)
+        self._requested_file_index = file_index
+        info = getattr(handler, "torrent_info", None)
+        self.files = list(info["files"]) if info else []
+        self.file_index = self._pick_file(file_index) if self.files else 0
         self.httpd = None
         self.thread = None
+
+    def _sync_files(self):
+        if self.files:
+            return
+        info = getattr(self.handler, "torrent_info", None)
+        if not info:
+            return
+        files = info.get("files") or []
+        if files:
+            self.files = list(files)
+            self.file_index = self._pick_file(self._requested_file_index)
 
     def _pick_file(self, file_index):
         if file_index is not None:
@@ -296,6 +310,7 @@ class TorrentStreamServer:
         return self
 
     def url(self, file_index=None):
+        self._sync_files()
         index = self.file_index if file_index is None else file_index
         return f"http://{self.host}:{self.port}/{index}"
 

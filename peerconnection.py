@@ -9,10 +9,15 @@ from time import monotonic
 import bencodepy
 
 import config
+import metadata as metadata_exchange
 
 
 class PeerConnection:
     """Download from and upload to one remote peer."""
+
+    LOCAL_PEX_ID = 1
+    LOCAL_METADATA_ID = 2
+    METADATA_REQUEST_LIMIT = 8
 
     def __init__(self, handler, ip, port, sock=None, settings=None,
                  download_limiter=None, upload_limiter=None):
@@ -32,6 +37,8 @@ class PeerConnection:
         self.peer_interested = False
         self.am_choking = True
         self.peer_has = set()
+        self.peer_has_all = False
+        self.pending_bitfield = None
         self.inflight = set()
         self.state_lock = threading.RLock()
         self.send_lock = threading.Lock()
@@ -44,6 +51,9 @@ class PeerConnection:
         self.last_data_at = monotonic()
         self.pex_id = None
         self.pex_last_sent = 0.0
+        self.ut_metadata_id = None
+        self.metadata_size = None
+        self.metadata_rejected = set()
         self.ext_handshake_sent = False
         self.peer_supports_ext = False
         self.connection_timeout = float(
@@ -110,6 +120,12 @@ class PeerConnection:
             except OSError:
                 pass
             self.sock = None
+        cleanup = getattr(self.handler, "metadata_peer_closed", None)
+        if callable(cleanup):
+            try:
+                cleanup(self.key)
+            except Exception:
+                pass
         self.handler._unregister_peer(self)
 
     # -- connection setup ------------------------------------------------
@@ -241,18 +257,33 @@ class PeerConnection:
     def send_keepalive(self):
         self.send(b"\x00\x00\x00\x00")
 
+    def _send_extended_message(self, extension_id, body, tail=b""):
+        payload = bytes([extension_id]) + body + tail
+        self.send(struct.pack(">IB", 1 + len(payload), 20) + payload)
+
     def _send_ext_handshake(self):
-        if (not self._setting("enable_pex", config.ENABLE_PEX)
-                or self.ext_handshake_sent or not self.peer_supports_ext):
+        if self.ext_handshake_sent or not self.peer_supports_ext:
             return
         self.ext_handshake_sent = True
-        payload = bencodepy.encode({
-            b"m": {b"ut_pex": 1},
+        extensions = {b"ut_metadata": self.LOCAL_METADATA_ID}
+        if self._setting("enable_pex", config.ENABLE_PEX):
+            extensions[b"ut_pex"] = self.LOCAL_PEX_ID
+        payload = {
+            b"m": extensions,
             b"v": b"pytorrent/1.0",
             b"p": self.handler.listen_port,
             b"reqq": 250,
-        })
-        self.send(struct.pack(">IB", 2 + len(payload), 20) + b"\x00" + payload)
+        }
+        getter = getattr(self.handler, "get_metadata_bytes", None)
+        if callable(getter):
+            try:
+                raw = getter()
+            except Exception:
+                raw = None
+            if raw:
+                payload[b"metadata_size"] = len(raw)
+        encoded = bencodepy.encode(payload)
+        self._send_extended_message(0, encoded)
 
     def _send_pex(self):
         if (not self._setting("enable_pex", config.ENABLE_PEX)
@@ -275,8 +306,106 @@ class PeerConnection:
                 continue
         if not compact:
             return
-        payload = bytes([self.pex_id]) + bencodepy.encode({b"added": bytes(compact)})
-        self.send(struct.pack(">IB", 2 + len(payload), 20) + b"\x14" + payload)
+        encoded = bencodepy.encode({b"added": bytes(compact)})
+        self._send_extended_message(self.pex_id, encoded)
+
+    def _maybe_request_metadata(self):
+        handler = self.handler
+        if not getattr(handler, "metadata_pending", False):
+            return
+        if self.ut_metadata_id is None:
+            return
+        getter = getattr(handler, "metadata_request_pieces", None)
+        if not callable(getter):
+            return
+        try:
+            pieces = getter(
+                self.key,
+                self.METADATA_REQUEST_LIMIT,
+                exclude=self.metadata_rejected,
+            )
+        except Exception:
+            return
+        for piece in pieces:
+            header = metadata_exchange.build_metadata_header(
+                metadata_exchange.MSG_REQUEST, piece
+            )
+            self._send_extended_message(self.ut_metadata_id, header)
+
+    def _send_metadata_response(self, piece):
+        if self.ut_metadata_id is None:
+            return
+        getter = getattr(self.handler, "get_metadata_bytes", None)
+        raw = None
+        if callable(getter):
+            try:
+                raw = getter()
+            except Exception:
+                raw = None
+        if not raw:
+            header = metadata_exchange.build_metadata_header(
+                metadata_exchange.MSG_REJECT, piece
+            )
+            self._send_extended_message(self.ut_metadata_id, header)
+            return
+        start = piece * metadata_exchange.METADATA_PIECE_SIZE
+        if start >= len(raw):
+            header = metadata_exchange.build_metadata_header(
+                metadata_exchange.MSG_REJECT, piece
+            )
+            self._send_extended_message(self.ut_metadata_id, header)
+            return
+        chunk = raw[start:start + metadata_exchange.METADATA_PIECE_SIZE]
+        header = metadata_exchange.build_metadata_header(
+            metadata_exchange.MSG_DATA, piece, total_size=len(raw)
+        )
+        self._send_extended_message(self.ut_metadata_id, header, chunk)
+
+    def _handle_metadata_message(self, body):
+        try:
+            header, tail = metadata_exchange.split_bencoded(body)
+        except Exception:
+            return
+        if not isinstance(header, dict):
+            return
+        msg_type = header.get(b"msg_type")
+        piece = header.get(b"piece")
+        if isinstance(msg_type, bool) or not isinstance(msg_type, int):
+            return
+        if isinstance(piece, bool) or not isinstance(piece, int) or piece < 0:
+            return
+        handler = self.handler
+        if msg_type == metadata_exchange.MSG_REQUEST:
+            self._send_metadata_response(piece)
+            return
+        if msg_type == metadata_exchange.MSG_DATA:
+            total_size = header.get(b"total_size")
+            self.bytes_received += len(tail)
+            self.last_data_at = monotonic()
+            receiver = getattr(handler, "metadata_piece_received", None)
+            accepted = False
+            if callable(receiver):
+                try:
+                    accepted = bool(receiver(
+                        self.key, piece, tail, total_size=total_size
+                    ))
+                except Exception:
+                    accepted = False
+            if accepted:
+                self.metadata_rejected.discard(piece)
+            else:
+                self.metadata_rejected.add(piece)
+            self._maybe_request_metadata()
+            return
+        if msg_type == metadata_exchange.MSG_REJECT:
+            reject = getattr(handler, "metadata_piece_rejected", None)
+            if callable(reject):
+                try:
+                    reject(self.key, piece)
+                except Exception:
+                    pass
+            self.metadata_rejected.add(piece)
+            self._maybe_request_metadata()
 
     # -- extended protocol -----------------------------------------------
     def _handle_extended(self, payload):
@@ -284,20 +413,50 @@ class PeerConnection:
             return
         ext_id = payload[0]
         body = payload[1:]
-        try:
-            msg = bencodepy.decode(body) if body else {}
-        except Exception:
-            return
         if ext_id == 0:
-            m = msg.get(b"m", {}) if isinstance(msg, dict) else {}
-            if isinstance(m, dict) and b"ut_pex" in m:
-                try:
-                    self.pex_id = int(m[b"ut_pex"])
-                except (TypeError, ValueError):
-                    self.pex_id = None
+            try:
+                msg = bencodepy.decode(body) if body else {}
+            except Exception:
+                return
+            if not isinstance(msg, dict):
+                return
+            m = msg.get(b"m", {})
+            if isinstance(m, dict):
+                if b"ut_pex" in m:
+                    try:
+                        value = int(m[b"ut_pex"])
+                        self.pex_id = value if value > 0 else None
+                    except (TypeError, ValueError):
+                        self.pex_id = None
+                if b"ut_metadata" in m:
+                    try:
+                        value = int(m[b"ut_metadata"])
+                        self.ut_metadata_id = value if value > 0 else None
+                    except (TypeError, ValueError):
+                        self.ut_metadata_id = None
+            size = msg.get(b"metadata_size")
+            if (isinstance(size, int) and not isinstance(size, bool)
+                    and size > 0):
+                self.metadata_size = size
+                register = getattr(self.handler, "register_metadata_size", None)
+                if callable(register):
+                    try:
+                        register(size)
+                    except Exception:
+                        pass
+            self._maybe_request_metadata()
             return
-        if (ext_id == 1 and isinstance(msg, dict)
+        if ext_id == self.LOCAL_METADATA_ID:
+            self._handle_metadata_message(body)
+            return
+        if (ext_id == self.LOCAL_PEX_ID
                 and self._setting("enable_pex", config.ENABLE_PEX)):
+            try:
+                msg = bencodepy.decode(body) if body else {}
+            except Exception:
+                return
+            if not isinstance(msg, dict):
+                return
             added = msg.get(b"added")
             if isinstance(added, bytes):
                 peers = []
@@ -354,12 +513,17 @@ class PeerConnection:
                     self.peer_has.add(struct.unpack(">I", payload[:4])[0])
                 self.request_more()
         elif msg_id == 5:    # bitfield
+            total_pieces = self.handler.pm.total_pieces
+            if total_pieces == 0:
+                self.pending_bitfield = bytes(payload)
+                self.request_more()
+                return
             pieces = set()
             for i, byte in enumerate(payload):
                 for bit in range(8):
                     if byte & (1 << (7 - bit)):
                         idx = i * 8 + bit
-                        if idx < self.handler.pm.total_pieces:
+                        if idx < total_pieces:
                             pieces.add(idx)
             with self.state_lock:
                 self.peer_has.update(pieces)
@@ -374,8 +538,11 @@ class PeerConnection:
                 with self.state_lock:
                     self.inflight.discard((index, begin))
         elif msg_id == 14:   # have all (fast extension)
+            self.peer_has_all = True
+            total_pieces = self.handler.pm.total_pieces
             with self.state_lock:
-                self.peer_has = set(range(self.handler.pm.total_pieces))
+                if total_pieces:
+                    self.peer_has = set(range(total_pieces))
             self.request_more()
         elif msg_id == 20:   # extended (BEP-10)
             self._handle_extended(payload)
@@ -419,8 +586,32 @@ class PeerConnection:
         self.send(msg)
         self.handler._uploaded_bytes += len(block)
 
+    def _apply_pending_bitfield(self):
+        raw = self.pending_bitfield
+        total_pieces = self.handler.pm.total_pieces
+        if raw is None or total_pieces <= 0:
+            return
+        pieces = set()
+        for i, byte in enumerate(raw):
+            for bit in range(8):
+                if byte & (1 << (7 - bit)):
+                    idx = i * 8 + bit
+                    if idx < total_pieces:
+                        pieces.add(idx)
+        with self.state_lock:
+            self.peer_has.update(pieces)
+            self.pending_bitfield = None
+
     def request_more(self):
+        if getattr(self.handler, "metadata_pending", False):
+            self._maybe_request_metadata()
+            return
         pm = self.handler.pm
+        if self.pending_bitfield is not None:
+            self._apply_pending_bitfield()
+        if self.peer_has_all and pm.total_pieces:
+            with self.state_lock:
+                self.peer_has.update(range(pm.total_pieces))
         with self.state_lock:
             if self.choked or not self.alive or pm.is_complete():
                 return

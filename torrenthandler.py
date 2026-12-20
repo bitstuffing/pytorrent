@@ -7,6 +7,7 @@ peer sessions, trackers, and discovery helpers.  The lower layers live in
 """
 
 import argparse
+import hashlib
 import inspect
 import os
 import re
@@ -21,12 +22,14 @@ from rich.console import Console
 from rich.table import Table
 
 import config
+import metadata as metadata_exchange
 from handshakehandler import HandshakeHandler
+from magnet import is_magnet, parse_magnet
 from peerconnection import PeerConnection
 from piecemanager import BLOCK_SIZE, PieceManager
 from ratelimiter import RateLimiter
 from settings import Settings
-from storage import TorrentStorage, decode, parse_torrent
+from storage import TorrentStorage, decode, parse_info_dict, parse_torrent
 from trackerclient import TrackerClient, parse_peers
 
 sys.set_int_max_str_digits(10000)
@@ -59,6 +62,64 @@ def _make_id(name, info_hash):
     return f"{slug}-{info_hash.hex()[:8]}"
 
 
+class _PendingPieceManager:
+    """Inert piece manager used while magnet metadata is being fetched."""
+
+    def __init__(self):
+        self.total_pieces = 0
+        self.piece_length = 0
+        self.total_length = 0
+        self.pieces_hashes = b""
+        self.lock = threading.Condition(threading.Lock())
+        self.verified = set()
+        self.buffers = {}
+        self.requested = {}
+        self.cursor_piece = 0
+        self.endgame = False
+
+    def is_complete(self):
+        return False
+
+    def verified_count(self):
+        return 0
+
+    def downloaded_bytes(self):
+        return 0
+
+    def has_piece(self, index):
+        return False
+
+    def wait_for_piece(self, index, timeout=None):
+        return False
+
+    def set_cursor_for_byte(self, byte_offset):
+        return 0
+
+    def mark_verified(self, index):
+        return None
+
+    def mark_failed(self, index):
+        return None
+
+    def clear_peer_requests(self, pieces):
+        return None
+
+    def piece_size(self, index):
+        return 0
+
+    def block_count(self, index):
+        return 0
+
+    def piece_hash(self, index):
+        return b""
+
+    def add_block(self, index, begin, block):
+        return None
+
+    def next_requests(self, peer_has, limit, peer_inflight):
+        return []
+
+
 class TorrentHandler(HandshakeHandler):
     """Coordinates a single torrent: metadata, peers, storage, and discovery."""
 
@@ -80,36 +141,68 @@ class TorrentHandler(HandshakeHandler):
             "plain_ok": 0,
             "plain_fail": 0,
         }
-        self.torrent_info = self.parse_torrent_file(torrent_path)
-        self.info_hash = self.torrent_info["info_hash"]
-        self.name = self.torrent_info["name"]
-        self.id = _make_id(self.name, self.info_hash)
-        self.piece_length = self.torrent_info["piece_length"]
-        self.total_length = self.torrent_info["length"]
-        self.total_pieces = len(self.torrent_info["pieces"]) // 20
         self.error = None
         self.file_index = None
         self.download_only = False
 
-        self.storage = TorrentStorage(self.torrent_info, self.settings.download_path)
-        self.download_directory = self.storage.directory
-        self.file_lock = self.storage.lock
-        self.progress_file = self.storage.progress_path
+        self._metadata_lock = threading.Lock()
+        self._metadata_event = threading.Event()
+        self._metadata_apply_lock = threading.Lock()
+        self._metadata_ready = False
+        self._metadata_applying = False
+        self._metadata_bytes = None
+        self._metadata_size = None
+        self._metadata_pieces = {}
+        self._metadata_inflight = {}
 
-        piece_kwargs = _supported_kwargs(
-            PieceManager,
-            {
-                "settings": self.settings,
-                "piece_window": self.settings.piece_window,
-            },
-        )
-        self.pm = PieceManager(
-            self.total_pieces,
-            self.piece_length,
-            self.total_length,
-            self.torrent_info["pieces"],
-            **piece_kwargs,
-        )
+        self.is_magnet = is_magnet(torrent_path)
+        self.magnet = None
+        self._magnet_trackers = []
+        if self.is_magnet:
+            self.magnet = parse_magnet(torrent_path)
+            self.torrent_info = None
+            self.info_hash = self.magnet["info_hash"]
+            self.name = self.magnet["display_name"]
+            self.id = _make_id(self.name, self.info_hash)
+            self._magnet_trackers = list(self.magnet["trackers"])
+            self.piece_length = 0
+            self.total_length = 0
+            self.total_pieces = 0
+            self.storage = None
+            self.download_directory = None
+            self.file_lock = None
+            self.progress_file = None
+            self.pm = _PendingPieceManager()
+        else:
+            self.torrent_info = self.parse_torrent_file(torrent_path)
+            self.info_hash = self.torrent_info["info_hash"]
+            self.name = self.torrent_info["name"]
+            self.id = _make_id(self.name, self.info_hash)
+            self.piece_length = self.torrent_info["piece_length"]
+            self.total_length = self.torrent_info["length"]
+            self.total_pieces = len(self.torrent_info["pieces"]) // 20
+            self.storage = TorrentStorage(
+                self.torrent_info, self.settings.download_path
+            )
+            self.download_directory = self.storage.directory
+            self.file_lock = self.storage.lock
+            self.progress_file = self.storage.progress_path
+            piece_kwargs = _supported_kwargs(
+                PieceManager,
+                {
+                    "settings": self.settings,
+                    "piece_window": self.settings.piece_window,
+                },
+            )
+            self.pm = PieceManager(
+                self.total_pieces,
+                self.piece_length,
+                self.total_length,
+                self.torrent_info["pieces"],
+                **piece_kwargs,
+            )
+            self._metadata_ready = True
+            self._metadata_event.set()
         self.stop_event = threading.Event()
         self.peers = {}
         self.peers_lock = threading.Lock()
@@ -167,10 +260,224 @@ class TorrentHandler(HandshakeHandler):
     def _decode(value):
         return decode(value)
 
+    @property
+    def metadata_pending(self):
+        return not self._metadata_ready
+
+    @property
+    def metadata_size(self):
+        if self._metadata_ready and self._metadata_bytes is not None:
+            return len(self._metadata_bytes)
+        return self._metadata_size
+
+    def get_metadata_bytes(self):
+        return self._metadata_bytes if self._metadata_ready else None
+
+    def wait_for_metadata(self, timeout=None):
+        return self._metadata_event.wait(timeout)
+
+    def register_metadata_size(self, size):
+        if isinstance(size, bool) or not isinstance(size, int):
+            return False
+        if size <= 0 or size > metadata_exchange.MAX_METADATA_SIZE:
+            return False
+        with self._metadata_lock:
+            if self._metadata_ready:
+                return False
+            if self._metadata_size is None:
+                self._metadata_size = size
+                return True
+            return self._metadata_size == size
+
+    def _release_metadata_inflight_locked(self, peer_key, piece):
+        owner = self._metadata_inflight.get(piece)
+        if owner is None or owner[0] == peer_key:
+            self._metadata_inflight.pop(piece, None)
+
+    def metadata_request_pieces(self, peer_key, limit=8, exclude=None):
+        excluded = set(exclude or ())
+        now = monotonic()
+        with self._metadata_lock:
+            if self._metadata_ready or self._metadata_applying:
+                return []
+            for piece, (owner, timestamp) in list(self._metadata_inflight.items()):
+                if now - timestamp >= metadata_exchange.REQUEST_TIMEOUT:
+                    self._metadata_inflight.pop(piece, None)
+            if self._metadata_size is None:
+                total = 1
+            else:
+                total = metadata_exchange.metadata_piece_count(self._metadata_size)
+            wanted = []
+            limit = max(1, int(limit))
+            for piece in range(total):
+                if len(wanted) >= limit:
+                    break
+                if piece in self._metadata_pieces:
+                    continue
+                if piece in excluded or piece in self._metadata_inflight:
+                    continue
+                self._metadata_inflight[piece] = (peer_key, now)
+                wanted.append(piece)
+            return wanted
+
+    def metadata_piece_received(self, peer_key, piece, data, total_size=None):
+        if isinstance(piece, bool) or not isinstance(piece, int) or piece < 0:
+            return False
+        if not isinstance(data, (bytes, bytearray)):
+            return False
+        data = bytes(data)
+        finished = None
+        mismatch = False
+        with self._metadata_lock:
+            if self._metadata_ready or self._metadata_applying:
+                return True
+            if (isinstance(total_size, int) and not isinstance(total_size, bool)
+                    and total_size > 0):
+                if total_size > metadata_exchange.MAX_METADATA_SIZE:
+                    self._release_metadata_inflight_locked(peer_key, piece)
+                    return False
+                if self._metadata_size is None:
+                    self._metadata_size = total_size
+                elif self._metadata_size != total_size:
+                    self._release_metadata_inflight_locked(peer_key, piece)
+                    return False
+            if self._metadata_size is None:
+                if piece == 0 and 0 < len(data) < metadata_exchange.METADATA_PIECE_SIZE:
+                    self._metadata_size = len(data)
+                else:
+                    self._release_metadata_inflight_locked(peer_key, piece)
+                    return False
+            start = piece * metadata_exchange.METADATA_PIECE_SIZE
+            if start >= self._metadata_size:
+                self._release_metadata_inflight_locked(peer_key, piece)
+                return False
+            expected = min(
+                metadata_exchange.METADATA_PIECE_SIZE,
+                self._metadata_size - start,
+            )
+            if len(data) != expected:
+                self._release_metadata_inflight_locked(peer_key, piece)
+                return False
+            self._metadata_pieces[piece] = data
+            self._metadata_inflight.pop(piece, None)
+            total_pieces = metadata_exchange.metadata_piece_count(
+                self._metadata_size
+            )
+            if (len(self._metadata_pieces) == total_pieces
+                    and all(i in self._metadata_pieces for i in range(total_pieces))):
+                raw = b"".join(
+                    self._metadata_pieces[i] for i in range(total_pieces)
+                )
+                if (len(raw) != self._metadata_size
+                        or hashlib.sha1(raw).digest() != self.info_hash):
+                    self._metadata_pieces.clear()
+                    self._metadata_inflight.clear()
+                    mismatch = True
+                else:
+                    self._metadata_applying = True
+                    finished = raw
+        if mismatch:
+            self.console.log("[yellow]Metadata hash mismatch; retrying[/]")
+            return False
+        if finished is not None:
+            self._finalize_metadata(finished)
+        return True
+
+    def metadata_piece_rejected(self, peer_key, piece):
+        if isinstance(piece, bool) or not isinstance(piece, int):
+            return
+        with self._metadata_lock:
+            owner = self._metadata_inflight.get(piece)
+            if owner is not None and owner[0] == peer_key:
+                self._metadata_inflight.pop(piece, None)
+
+    def metadata_peer_closed(self, peer_key):
+        with self._metadata_lock:
+            for piece, (owner, _timestamp) in list(
+                self._metadata_inflight.items()
+            ):
+                if owner == peer_key:
+                    self._metadata_inflight.pop(piece, None)
+
+    def _finalize_metadata(self, raw):
+        try:
+            self.apply_metadata(raw)
+        except Exception as exc:
+            with self._metadata_lock:
+                self._metadata_applying = False
+                self._metadata_pieces.clear()
+                self._metadata_inflight.clear()
+            self.console.log(f"[yellow]Metadata rejected: {exc}[/]")
+
+    def apply_metadata(self, metadata_bytes, trackers=None):
+        raw = bytes(metadata_bytes)
+        if hashlib.sha1(raw).digest() != self.info_hash:
+            raise ValueError("metadata hash does not match the info hash")
+        with self._metadata_apply_lock:
+            if self._metadata_ready:
+                return self.torrent_info
+            info = metadata_exchange.decode_metadata(raw)
+            if not isinstance(info, dict):
+                raise ValueError("metadata is not a torrent info dictionary")
+            tracker_list = list(
+                self._magnet_trackers if trackers is None else trackers
+            )
+            torrent_info = parse_info_dict(
+                info, trackers=tracker_list, info_hash=self.info_hash
+            )
+            storage = TorrentStorage(torrent_info, self.settings.download_path)
+            piece_kwargs = _supported_kwargs(
+                PieceManager,
+                {
+                    "settings": self.settings,
+                    "piece_window": self.settings.piece_window,
+                },
+            )
+            pm = PieceManager(
+                len(torrent_info["pieces"]) // 20,
+                torrent_info["piece_length"],
+                torrent_info["length"],
+                torrent_info["pieces"],
+                **piece_kwargs,
+            )
+            with self._metadata_lock:
+                self.torrent_info = torrent_info
+                self.name = torrent_info["name"]
+                self.piece_length = torrent_info["piece_length"]
+                self.total_length = torrent_info["length"]
+                self.total_pieces = len(torrent_info["pieces"]) // 20
+                self.storage = storage
+                self.download_directory = storage.directory
+                self.file_lock = storage.lock
+                self.progress_file = storage.progress_path
+                self.pm = pm
+                self._metadata_bytes = raw
+                self._metadata_size = len(raw)
+                self._metadata_ready = True
+                self._metadata_applying = False
+                self._metadata_pieces.clear()
+                self._metadata_inflight.clear()
+            self._metadata_event.set()
+            self.load_progress()
+            self.console.log(f"[green]Metadata received for {self.name}[/]")
+            with self.peers_lock:
+                peers = list(self.peers.values())
+            for peer in peers:
+                try:
+                    peer._send_bitfield()
+                    peer.request_more()
+                except Exception:
+                    pass
+            return self.torrent_info
+
     def _prepare_files(self):
+        if self.storage is None:
+            return
         self.storage.prepare_files()
 
     def load_progress(self):
+        if self.storage is None:
+            return
         pieces = self.storage.load_progress(self.total_pieces)
         if pieces is None:
             return
@@ -182,6 +489,8 @@ class TorrentHandler(HandshakeHandler):
             )
 
     def save_progress(self):
+        if self.storage is None:
+            return
         with self.pm.lock:
             pieces = sorted(self.pm.verified)
         self.storage.save_progress(pieces)
@@ -206,6 +515,8 @@ class TorrentHandler(HandshakeHandler):
         self.storage.write_piece(index, self.piece_length, data)
 
     def read_global_range(self, start, end, timeout=60):
+        if self.metadata_pending:
+            raise ValueError("torrent metadata is not available yet")
         if start < 0 or end > self.total_length or start > end:
             raise ValueError("range outside the torrent")
         if start == end:
@@ -222,6 +533,8 @@ class TorrentHandler(HandshakeHandler):
         return self.storage.read_global_range(start, end)
 
     def read_file_range(self, file_index, start, length, timeout=60):
+        if self.torrent_info is None:
+            raise ValueError("torrent metadata is not available yet")
         file = self.torrent_info["files"][file_index]
         if start < 0 or start > file["length"]:
             raise ValueError("range outside the file")
@@ -243,8 +556,13 @@ class TorrentHandler(HandshakeHandler):
         )
 
     # -- trackers --------------------------------------------------------
+    def _torrent_trackers(self):
+        if self.torrent_info is None:
+            return list(self._magnet_trackers)
+        return self.torrent_info["trackers"]
+
     def tracker_list(self):
-        return self._trackers.tracker_list(self.torrent_info["trackers"])
+        return self._trackers.tracker_list(self._torrent_trackers())
 
     def _announce_udp(self, tracker_url, params, numwant):
         peers = self._trackers._announce_udp(tracker_url, params, numwant)
@@ -258,7 +576,10 @@ class TorrentHandler(HandshakeHandler):
     def announce(self, event="started"):
         self._last_announce = monotonic()
         downloaded = self.pm.downloaded_bytes()
-        left = max(0, self.total_length - downloaded)
+        if self.metadata_pending:
+            left = 1
+        else:
+            left = max(0, self.total_length - downloaded)
         with self.peers_lock:
             alive = sum(1 for p in self.peers.values() if p.alive)
         threshold = max(0, int(self.settings.starved_peer_threshold))
@@ -283,7 +604,7 @@ class TorrentHandler(HandshakeHandler):
             announce_kwargs["event"] = event
         try:
             peers = self._trackers.announce(
-                self.torrent_info["trackers"], **announce_kwargs
+                self._torrent_trackers(), **announce_kwargs
             )
         finally:
             self._announce_interval = self._trackers.interval
@@ -643,9 +964,13 @@ class TorrentHandler(HandshakeHandler):
         if self.pm.is_complete():
             return "Seeding"
         if self._started_at is None:
+            if self.metadata_pending:
+                return "Fetching metadata"
             return "Queued"
         if self.stop_event.is_set():
             return "Paused"
+        if self.metadata_pending:
+            return "Fetching metadata"
         return "Downloading"
 
     def _sample_rates(self):
@@ -727,7 +1052,9 @@ class TorrentHandler(HandshakeHandler):
             max(0.0, monotonic() - self._started_at)
             if self._started_at is not None else 0.0
         )
-        active = 1 if entry["state"] in ("Downloading", "Seeding") else 0
+        active = 1 if entry["state"] in (
+            "Downloading", "Seeding", "Fetching metadata"
+        ) else 0
         return {
             "schema": 1,
             "global": {
@@ -789,7 +1116,10 @@ def _build_parser():
         prog="torrenthandler.py",
         description="Run one or more torrents with the PyTorrent engine.",
     )
-    parser.add_argument("torrents", nargs="+", help="one or more .torrent files")
+    parser.add_argument(
+        "torrents", nargs="+",
+        help="one or more .torrent files or magnet URIs",
+    )
     parser.add_argument("--settings", dest="settings_path", metavar="PATH",
                         help="settings JSON file to load")
     parser.add_argument("--download-rate", dest="download_rate", type=float,
@@ -1022,8 +1352,8 @@ def main(argv=None):
         argv = sys.argv[1:]
     if not argv:
         print(
-            "Usage: python torrenthandler.py <file.torrent> "
-            "[more.torrent ...] [--settings PATH] [--download-rate KBPS] "
+            "Usage: python torrenthandler.py <file.torrent|magnet:?xt=...> "
+            "[more sources ...] [--settings PATH] [--download-rate KBPS] "
             "[--upload-rate KBPS] [--download] [--port N] [--file N]"
         )
         return 1

@@ -15,6 +15,7 @@ from rich.text import Text
 _STATE_STYLES = {
     "Downloading": "green",
     "Seeding": "cyan",
+    "Fetching metadata": "magenta",
     "Paused": "yellow",
     "Queued": "dim",
     "Error": "red",
@@ -139,6 +140,43 @@ def _shorten(value, limit):
     if len(text) <= limit:
         return text
     return text[: limit - 1] + "\u2026"
+
+
+def _is_fetching_metadata(state):
+    """True while a magnet link waits for metadata (BEP-9)."""
+    return str(state or "").strip().lower().startswith("fetching metadata")
+
+
+def _state_style(state):
+    """Resolve a state label to its style, tolerating case differences."""
+    if state in _STATE_STYLES:
+        return _STATE_STYLES[state]
+    lowered = str(state or "").strip().lower()
+    for label, style in _STATE_STYLES.items():
+        if label.lower() == lowered:
+            return style
+    if lowered.startswith("fetching metadata"):
+        return _STATE_STYLES["Fetching metadata"]
+    return ""
+
+
+def _display_size(download):
+    """Size cell value; unknown magnet sizes render as '--' instead of '0 B'."""
+    size = download.get("size")
+    if _is_fetching_metadata(download.get("state")):
+        number = _as_float(size)
+        if number is None or number <= 0:
+            return "--"
+    return format_bytes(size)
+
+
+def _display_pieces(download):
+    """Piece counter cell value; '0/0' is noise while metadata is unknown."""
+    pieces = download.get("pieces")
+    text = str(pieces) if pieces not in (None, "") else ""
+    if _is_fetching_metadata(download.get("state")) and text in ("", "0", "0/0"):
+        return "-"
+    return text or "-"
 
 
 def _is_snapshot(value):
@@ -316,15 +354,15 @@ class Dashboard:
             table.add_row(
                 marker,
                 name,
-                format_bytes(download.get("size")),
+                _display_size(download),
                 format_bytes(download.get("downloaded")),
                 _progress_cell(download.get("progress")),
                 format_rate_short(download.get("download_rate")),
                 format_rate_short(download.get("upload_rate")),
                 str(download.get("peers", 0)),
                 format_eta(download.get("eta_seconds")),
-                Text(state, style=_STATE_STYLES.get(state, "")),
-                str(download.get("pieces") or "-"),
+                Text(state, style=_state_style(state)),
+                _display_pieces(download),
                 f"{download.get('mse') or '-'} | {download.get('plain') or '-'}",
                 Text(error if error else "-", style="red" if error else "dim"),
                 style="bold" if selected else None,
@@ -342,15 +380,15 @@ class Dashboard:
         fields = [
             ("ID", str(download.get("id") or "-"), ""),
             ("Name", str(download.get("name") or "-"), ""),
-            ("State", state, _STATE_STYLES.get(state, "")),
+            ("State", state, _state_style(state)),
             ("Progress", _progress_cell(download.get("progress")), ""),
-            ("Size", format_bytes(download.get("size")), ""),
+            ("Size", _display_size(download), ""),
             ("Downloaded", format_bytes(download.get("downloaded")), ""),
             ("Down rate", format_rate(download.get("download_rate")), "green"),
             ("Up rate", format_rate(download.get("upload_rate")), "yellow"),
             ("Peers", str(download.get("peers", 0)), ""),
             ("ETA", format_eta(download.get("eta_seconds")), ""),
-            ("Pieces", str(download.get("pieces") or "-"), "cyan"),
+            ("Pieces", _display_pieces(download), "cyan"),
             ("MSE", str(download.get("mse") or "-"), ""),
             ("Plain", str(download.get("plain") or "-"), ""),
             ("Error", error if error else "-", "red" if error else "dim"),
