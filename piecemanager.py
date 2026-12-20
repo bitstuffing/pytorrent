@@ -26,11 +26,22 @@ class PieceManager:
     are downloaded before the rest of the torrent.
     """
 
-    def __init__(self, total_pieces, piece_length, total_length, pieces_hashes):
+    def __init__(self, total_pieces, piece_length, total_length, pieces_hashes,
+                 settings=None, piece_window=None):
         self.total_pieces = total_pieces
         self.piece_length = piece_length
         self.total_length = total_length
         self.pieces_hashes = pieces_hashes
+        self.settings = settings
+        self.request_batch = max(1, int(
+            self._setting("request_batch", config.REQUEST_BATCH)
+        ))
+        if piece_window is not None:
+            self.piece_window = max(1, int(piece_window))
+        else:
+            self.piece_window = max(1, int(
+                self._setting("piece_window", config.PIECE_WINDOW)
+            ))
 
         self.lock = threading.Condition(threading.Lock())
         self.verified = set()
@@ -40,6 +51,19 @@ class PieceManager:
         self.endgame = False
         self._window = None
         self._window_cursor = -1
+
+    def _setting(self, name, default):
+        settings = self.settings
+        if settings is not None:
+            if isinstance(settings, dict):
+                value = settings.get(name)
+                if value is not None:
+                    return value
+            else:
+                value = getattr(settings, name, None)
+                if value is not None:
+                    return value
+        return default
 
     # -- state queries ---------------------------------------------------
     def is_complete(self):
@@ -78,7 +102,7 @@ class PieceManager:
                 self.cursor_piece = piece
                 self._window = None
                 # Drop stale requests that are far from the new play position.
-                far = config.REQUEST_BATCH * 8
+                far = self.request_batch * 8
                 for key in [k for k in self.requested if abs(k[0] - piece) > far]:
                     self.requested.pop(key, None)
                 self.lock.notify_all()
@@ -157,7 +181,7 @@ class PieceManager:
                 return requests_out
 
             remaining = self.total_pieces - len(self.verified)
-            self.endgame = remaining <= max(8, config.REQUEST_BATCH * 2)
+            self.endgame = remaining <= max(8, self.request_batch * 2)
             t = monotonic()
             chosen = set()
 
@@ -192,7 +216,7 @@ class PieceManager:
             if len(requests_out) < limit and not self.endgame:
                 prefetch_end = min(
                     self.total_pieces,
-                    cursor + HOT_WINDOW + config.PIECE_WINDOW,
+                    cursor + HOT_WINDOW + self.piece_window,
                 )
                 scan(range(min(self.total_pieces, cursor + HOT_WINDOW),
                            prefetch_end))

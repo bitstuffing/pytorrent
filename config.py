@@ -1,4 +1,4 @@
-"""Runtime configuration for the PyTorrent engine."""
+"""Runtime configuration defaults for the PyTorrent engine."""
 
 # Storage and listening ports.
 DOWNLOAD_PATH = "./downloads/"
@@ -6,6 +6,28 @@ SERVER_PORT = 8000
 TORRENT_PORT_RANGE = (6881, 6891)
 MAX_WORKERS = 5
 MAX_TIMEOUT_PER_CONNECTION = 20
+CONFIG_PATH = "pytorrent-settings.json"
+
+# Multi-torrent scheduling and connection limits.
+MAX_ACTIVE_DOWNLOADS = 4
+MAX_CONNECTIONS_PER_TORRENT = 30
+MAX_TOTAL_CONNECTIONS = 120
+MAX_PEERS_PER_TORRENT = 80
+CONNECTION_TIMEOUT = 15
+
+# Rate limits in KiB per second; 0 means unlimited.
+DOWNLOAD_RATE_LIMIT_KBPS = 0
+UPLOAD_RATE_LIMIT_KBPS = 0
+RATIO_LIMIT = 0.0
+SEED_TIME_LIMIT = 0
+
+# Tracker announce tuning.
+TRACKER_REANNOUNCE_INTERVAL = 30
+TRACKER_MIN_INTERVAL = 60
+TRACKER_MAX_INTERVAL = 1800
+STARVED_PEER_THRESHOLD = 3
+NUMWANT_NORMAL = 80
+NUMWANT_STARVED = 100
 
 # Handshake preferences.  Most peers do not implement MSE, so encrypted
 # failures fall back to the plain handshake and stay quiet by default.

@@ -71,13 +71,28 @@ class HandshakeHandler:
     BT_HANDSHAKE_LEN = 68  # 1 + 19 + 8 + info_hash(20) + peer_id(20)
     PROTOCOL_NAME = b"BitTorrent protocol"
 
-    def __init__(self, console, peer_ip=None, peer_port=None, enable_plain=True):
+    def __init__(self, console, peer_ip=None, peer_port=None, enable_plain=True,
+                 settings=None):
         self.console = console
         self.peer_ip = peer_ip
         self.peer_port = peer_port
+        self.settings = settings
         self.enable_plain = enable_plain
         self.peer_id = self.generate_peer_id().encode("utf-8")
         self.console.log(f"Generated Peer ID: {self.peer_id.decode('utf-8')}")
+
+    def _setting(self, name, default):
+        settings = getattr(self, "settings", None)
+        if settings is not None:
+            if isinstance(settings, dict):
+                value = settings.get(name)
+                if value is not None:
+                    return value
+            else:
+                value = getattr(settings, name, None)
+                if value is not None:
+                    return value
+        return default
 
     def _inc_stat(self, key, value=1):
         stats = getattr(self, "stats", None)
@@ -309,7 +324,8 @@ class HandshakeHandler:
 
             # 5) B -> A: ENCRYPT(VC, crypto_select, PadD, IB).
             padb_len, encrypted = self._find_vc(sock, rc4_in)
-            if getattr(config, "LOG_MSE_ERRORS", True):
+            if self._setting("log_mse_errors",
+                             getattr(config, "LOG_MSE_ERRORS", False)):
                 self.console.log(
                     f"[cyan]MSE: synchronized after PadB={padb_len} bytes[/]"
                 )
@@ -362,7 +378,8 @@ class HandshakeHandler:
                 rc4_out = None
 
             self._inc_stat("mse_ok")
-            if getattr(config, "LOG_MSE_ERRORS", True):
+            if self._setting("log_mse_errors",
+                             getattr(config, "LOG_MSE_ERRORS", False)):
                 self.console.log("[green]MSE handshake completed successfully[/]")
             return {
                 "rc4_in": rc4_in,
@@ -375,6 +392,7 @@ class HandshakeHandler:
 
         except Exception as e:
             self._inc_stat("mse_fail")
-            if getattr(config, "LOG_MSE_ERRORS", True):
+            if self._setting("log_mse_errors",
+                             getattr(config, "LOG_MSE_ERRORS", False)):
                 self.console.log(f"[red]Error during encrypted handshake: {e}[/]")
             return None

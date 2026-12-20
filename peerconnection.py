@@ -14,13 +14,17 @@ import config
 class PeerConnection:
     """Download from and upload to one remote peer."""
 
-    def __init__(self, handler, ip, port, sock=None):
+    def __init__(self, handler, ip, port, sock=None, settings=None,
+                 download_limiter=None, upload_limiter=None):
         self.handler = handler
         self.ip = ip
         self.port = port
         self.key = (ip, port)
         self.sock = sock
         self.incoming = sock is not None
+        self.settings = settings
+        self.download_limiter = download_limiter
+        self.upload_limiter = upload_limiter
         self.rc4_in = None
         self.rc4_out = None
         self.decrypted = b""
@@ -42,6 +46,31 @@ class PeerConnection:
         self.pex_last_sent = 0.0
         self.ext_handshake_sent = False
         self.peer_supports_ext = False
+        self.connection_timeout = float(
+            self._setting("connection_timeout", 15) or 15
+        )
+        self.idle_drop = float(self._setting("peer_idle_drop", 90) or 90)
+
+    def _setting(self, name, default):
+        settings = self.settings
+        if settings is not None:
+            if isinstance(settings, dict):
+                value = settings.get(name)
+                if value is not None:
+                    return value
+            else:
+                value = getattr(settings, name, None)
+                if value is not None:
+                    return value
+        config_name = name.upper()
+        if hasattr(config, config_name):
+            return getattr(config, config_name)
+        return default
+
+    def _read_timeout(self):
+        if self.settings is not None:
+            return max(1.0, self.connection_timeout, self.idle_drop)
+        return max(180, config.MAX_TIMEOUT_PER_CONNECTION * 3)
 
     # -- lifecycle -------------------------------------------------------
     def start(self):
@@ -56,7 +85,7 @@ class PeerConnection:
                     return
                 self.peer_supports_ext = ext
                 try:
-                    self.sock.settimeout(180)
+                    self.sock.settimeout(self._read_timeout())
                 except OSError:
                     pass
             elif not self._connect():
@@ -85,7 +114,7 @@ class PeerConnection:
 
     # -- connection setup ------------------------------------------------
     def _connect(self):
-        if config.ENABLE_ENCRYPTED:
+        if self._setting("enable_encrypted", config.ENABLE_ENCRYPTED):
             s = self._new_socket()
             if s is None:
                 return False
@@ -107,7 +136,7 @@ class PeerConnection:
             except OSError:
                 pass
 
-        if not config.ENABLE_PLAIN:
+        if not self._setting("enable_plain", config.ENABLE_PLAIN):
             return False
 
         s = self._new_socket()
@@ -131,9 +160,9 @@ class PeerConnection:
     def _new_socket(self):
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(15)
+            s.settimeout(self.connection_timeout)
             s.connect((self.ip, self.port))
-            s.settimeout(max(180, config.MAX_TIMEOUT_PER_CONNECTION * 3))
+            s.settimeout(self._read_timeout())
             return s
         except OSError:
             return None
@@ -176,6 +205,9 @@ class PeerConnection:
         with self.send_lock:
             if self.sock is None:
                 return
+            if (self.upload_limiter is not None and len(message) > 5
+                    and message[4] == 7):
+                self.upload_limiter.acquire(max(0, len(message) - 13))
             if self.rc4_out:
                 message = self.rc4_out.crypt(message)
             try:
@@ -210,8 +242,8 @@ class PeerConnection:
         self.send(b"\x00\x00\x00\x00")
 
     def _send_ext_handshake(self):
-        if (not config.ENABLE_PEX or self.ext_handshake_sent
-                or not self.peer_supports_ext):
+        if (not self._setting("enable_pex", config.ENABLE_PEX)
+                or self.ext_handshake_sent or not self.peer_supports_ext):
             return
         self.ext_handshake_sent = True
         payload = bencodepy.encode({
@@ -223,7 +255,8 @@ class PeerConnection:
         self.send(struct.pack(">IB", 2 + len(payload), 20) + b"\x00" + payload)
 
     def _send_pex(self):
-        if not config.ENABLE_PEX or self.pex_id is None:
+        if (not self._setting("enable_pex", config.ENABLE_PEX)
+                or self.pex_id is None):
             return
         now = monotonic()
         if now - self.pex_last_sent < 60:
@@ -263,7 +296,8 @@ class PeerConnection:
                 except (TypeError, ValueError):
                     self.pex_id = None
             return
-        if ext_id == 1 and config.ENABLE_PEX and isinstance(msg, dict):
+        if (ext_id == 1 and isinstance(msg, dict)
+                and self._setting("enable_pex", config.ENABLE_PEX)):
             added = msg.get(b"added")
             if isinstance(added, bytes):
                 peers = []
@@ -349,6 +383,8 @@ class PeerConnection:
     def _handle_piece(self, payload):
         if len(payload) < 8:
             return
+        if self.download_limiter is not None:
+            self.download_limiter.acquire(len(payload))
         index, begin = struct.unpack(">II", payload[:8])
         block = payload[8:]
         self.bytes_received += len(block)
@@ -388,10 +424,17 @@ class PeerConnection:
         with self.state_lock:
             if self.choked or not self.alive or pm.is_complete():
                 return
-            max_inflight = (
-                config.MAX_INFLIGHT_ENDGAME if pm.endgame else config.MAX_INFLIGHT
+            max_inflight = int(self._setting(
+                "max_inflight_endgame" if pm.endgame else "max_inflight",
+                config.MAX_INFLIGHT_ENDGAME if pm.endgame else config.MAX_INFLIGHT,
+            ))
+            request_batch = max(1, int(self._setting(
+                "request_batch", config.REQUEST_BATCH
+            )))
+            want = min(
+                max(0, max_inflight - len(self.inflight)),
+                request_batch,
             )
-            want = max(0, max_inflight - len(self.inflight))
             if want == 0:
                 return
             requests_out = pm.next_requests(self.peer_has, want, self.inflight)

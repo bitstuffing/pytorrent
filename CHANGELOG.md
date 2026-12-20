@@ -1,6 +1,36 @@
 # Changelog
 
-## [Unreleased]
+## [2.0.0] - Unreleased
+
+Multi-torrent release: live settings, global and per-torrent rate limits, configurable swarm behaviour, and an eMule-like terminal UI.
+
+### Added
+- **`Settings` (`settings.py`)**: JSON-backed dataclass with `to_dict()`, `from_dict()`, `load()`, `save()`, and validation/clamping. Unknown keys are ignored and numeric strings are accepted where reasonable.
+- **`RateLimiter` (`ratelimiter.py`)**: thread-safe token bucket with `configure(rate_bytes_per_sec)` and `acquire(num_bytes, timeout=None)`. A rate of `0` means unlimited. Global and per-torrent limiters are supported.
+- **`TorrentManager` (`manager.py`)**: multi-torrent coordinator with `add`, `start`, `stop`, `wait`, `remove`, `pause`, `resume`, `set_setting`, `save_settings`, `get_handler`, and `status_snapshot()`. Extra torrents are queued according to `max_active_downloads`.
+- **Stable status snapshot** for the UI (`schema: 1`) with global rates, per-download progress, state, peers, ETA, piece counts, MSE/plain handshake counts, and the effective settings.
+- **eMule-like terminal dashboard**: compact per-download rows with progress bars, global rates, selectable details, and a settings panel, while preserving the existing `Dashboard` API (`set_status_provider`, `log`, `print`, `refresh`, `start`, `stop`, `render`).
+- **Interactive commands**: `quit`, `toggle_details`, `toggle_settings`, `select_next`, `select_prev`, `pause`, `resume`, `remove`, `set_download_rate`, `set_upload_rate`, `set_max_connections`, and `set_starved_interval` via `set_command_handler()` / `handle_key()`.
+- **CLI flags**: `--settings PATH`, `--download-rate KBPS`, `--upload-rate KBPS`, `--max-connections N`, `--starved-interval SECONDS`, `--numwant N`, `--starved-numwant N`, `--save-settings`, `--download`, `--port N`, and `--file INDEX`. Multiple torrent paths are accepted in one invocation.
+
+### Changed
+- **`PeerConnection`** accepts optional `settings`, `download_limiter`, and `upload_limiter`. Piece payloads are charged to the limiters after reception and before transmission; handshakes and keepalives are not rate limited. Request batches and in-flight windows follow settings when provided.
+- **`TrackerClient`** accepts optional `settings` and uses `numwant_normal`, `numwant_starved`, `starved_peer_threshold`, `tracker_reannounce_interval`, `tracker_min_interval`, and `tracker_max_interval`. Added `numwant_for(active_peers)` and `retry_interval(active_peers)` helpers.
+- **`PieceManager`** accepts optional `settings` or a `piece_window` override for `request_batch` and prefetch-window sizing. Existing constructor calls and defaults are unchanged.
+- **`HandshakeHandler`** accepts optional `settings` and reads `log_mse_errors` from them when present.
+- **`TorrentStreamServer`** reads `server_port`, `stream_chunk_size`, `stream_read_timeout`, and `stream_prebuffer_timeout` from the handler settings when available, falling back to `config.py`.
+- **`README.md`** rewritten for multi-torrent usage, settings, rate limits, the eMule-like UI, the snapshot schema, and the CLI contract.
+- Existing public APIs remain compatible: `TorrentHandler(path, console=None)`, `start()`, `stop()`, `status_table()`, `read_global_range()`, `PieceManager`, `PeerConnection`, and `streaming.TorrentStreamServer`.
+
+### Known limitations
+- UDP tracker support is best-effort (compact IPv4 peers; no scrape/auth extensions).
+- DHT/LSD/PEX are best-effort and cannot recover a dead or firewalled swarm.
+- No magnet metadata download (`.torrent` file required).
+- MSE/PE is best-effort; incoming connections are plain only.
+- No uTP (BEP-29); TCP only.
+- Learning/integration project; not production-hardened.
+
+## [1.0.0] - Unreleased
 
 Major rework of the project into a pure-Python BitTorrent engine intended for integration into other Python programs.
 

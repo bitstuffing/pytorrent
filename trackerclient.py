@@ -49,13 +49,59 @@ def parse_peers(field):
 class TrackerClient:
     """Announces a torrent to its trackers and collects discovered peers."""
 
-    def __init__(self, info_hash, peer_id, listen_port):
+    def __init__(self, info_hash, peer_id, listen_port, settings=None):
         self.info_hash = info_hash
         self.peer_id = peer_id
         self.listen_port = listen_port
-        self.interval = DEFAULT_INTERVAL
+        self.settings = settings
+        self.numwant_normal = int(self._setting("numwant_normal", 80))
+        self.numwant_starved = int(self._setting("numwant_starved", 100))
+        self.starved_peer_threshold = int(
+            self._setting("starved_peer_threshold", 3)
+        )
+        self.tracker_reannounce_interval = float(
+            self._setting("tracker_reannounce_interval", 30)
+        )
+        self.min_interval = float(self._setting("tracker_min_interval", MIN_INTERVAL))
+        self.max_interval = float(self._setting("tracker_max_interval", MAX_INTERVAL))
+        self.interval = max(
+            self.min_interval, min(DEFAULT_INTERVAL, self.max_interval)
+        )
         self._trackers_cache = []
         self._trackers_ts = 0.0
+
+    def _setting(self, name, default):
+        settings = self.settings
+        if settings is not None:
+            if isinstance(settings, dict):
+                value = settings.get(name)
+                if value is not None:
+                    return value
+            else:
+                value = getattr(settings, name, None)
+                if value is not None:
+                    return value
+        return default
+
+    def numwant_for(self, active_peers):
+        threshold = int(self._setting(
+            "starved_peer_threshold", self.starved_peer_threshold
+        ))
+        if active_peers < threshold:
+            return int(self._setting("numwant_starved", self.numwant_starved))
+        return int(self._setting("numwant_normal", self.numwant_normal))
+
+    def retry_interval(self, active_peers):
+        threshold = int(self._setting(
+            "starved_peer_threshold", self.starved_peer_threshold
+        ))
+        if active_peers < threshold:
+            reannounce = float(self._setting(
+                "tracker_reannounce_interval",
+                self.tracker_reannounce_interval,
+            ))
+            return min(self.interval, reannounce)
+        return self.interval
 
     def tracker_list(self, torrent_trackers):
         now = time.monotonic()
@@ -87,7 +133,9 @@ class TrackerClient:
         return out
 
     def announce(self, torrent_trackers, downloaded, left, uploaded, event=None,
-                 numwant=80):
+                 numwant=None):
+        if numwant is None:
+            numwant = int(self._setting("numwant_normal", self.numwant_normal))
         params = {
             "info_hash": self.info_hash,
             "peer_id": self.peer_id,
@@ -117,8 +165,14 @@ class TrackerClient:
                     interval = data.get(b"interval")
                     if isinstance(interval, int) and interval > 0:
                         # Respect tracker rate limits but keep retrying reasonably often.
+                        min_interval = float(self._setting(
+                            "tracker_min_interval", self.min_interval
+                        ))
+                        max_interval = float(self._setting(
+                            "tracker_max_interval", self.max_interval
+                        ))
                         self.interval = max(
-                            MIN_INTERVAL, min(int(interval), MAX_INTERVAL)
+                            min_interval, min(float(interval), max_interval)
                         )
                 if len(peers) >= PEER_RESULT_LIMIT:
                     break
@@ -190,8 +244,14 @@ class TrackerClient:
                 if action != 1 or rtx != tx:
                     continue
                 if isinstance(interval, int) and interval > 0:
+                    min_interval = float(self._setting(
+                        "tracker_min_interval", self.min_interval
+                    ))
+                    max_interval = float(self._setting(
+                        "tracker_max_interval", self.max_interval
+                    ))
                     self.interval = max(
-                        MIN_INTERVAL, min(int(interval), MAX_INTERVAL)
+                        min_interval, min(float(interval), max_interval)
                     )
                 peers = []
                 payload = data[20:]

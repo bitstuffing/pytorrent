@@ -23,6 +23,20 @@ VIDEO_EXTENSIONS = (
 AUDIO_EXTENSIONS = (".mp3", ".flac", ".ogg", ".m4a", ".aac", ".wav", ".opus")
 
 
+def _setting(handler, name, default):
+    settings = getattr(handler, "settings", None)
+    if settings is not None:
+        if isinstance(settings, dict):
+            value = settings.get(name)
+            if value is not None:
+                return value
+        else:
+            value = getattr(settings, name, None)
+            if value is not None:
+                return value
+    return default
+
+
 def guess_type(name):
     ctype, _ = mimetypes.guess_type(name)
     return ctype or "application/octet-stream"
@@ -209,17 +223,23 @@ class _StreamRequestHandler(BaseHTTPRequestHandler):
         # Wait for the first piece so the player receives bytes immediately.
         app.handler.pm.wait_for_piece(
             global_start // app.handler.piece_length,
-            config.STREAM_PREBUFFER_TIMEOUT,
+            _setting(app.handler, "stream_prebuffer_timeout",
+                     config.STREAM_PREBUFFER_TIMEOUT),
         )
 
         self.wfile.flush()
         offset = start
-        chunk = config.STREAM_CHUNK_SIZE
+        chunk = int(_setting(
+            app.handler, "stream_chunk_size", config.STREAM_CHUNK_SIZE
+        ))
+        read_timeout = _setting(
+            app.handler, "stream_read_timeout", config.STREAM_READ_TIMEOUT
+        )
         while offset <= end:
             take = min(chunk, end - offset + 1)
             try:
                 data = app.handler.read_file_range(
-                    index, offset, take, config.STREAM_READ_TIMEOUT
+                    index, offset, take, read_timeout
                 )
             except (TimeoutError, ValueError):
                 # Do not pretend the response was complete.
@@ -235,7 +255,10 @@ class TorrentStreamServer:
     def __init__(self, handler, port=None, file_index=None, host="127.0.0.1"):
         self.handler = handler
         self.host = host
-        self.port = port if port is not None else config.SERVER_PORT
+        self.port = (
+            port if port is not None
+            else int(_setting(handler, "server_port", config.SERVER_PORT))
+        )
         self.files = handler.torrent_info["files"]
         self.file_index = self._pick_file(file_index)
         self.httpd = None
