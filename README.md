@@ -43,6 +43,7 @@ The engine is organized as a small set of cooperating layers:
 | Peer session | `peerconnection.py` | One BEP-3 wire-protocol session, including BEP-10/BEP-11 helpers. |
 | Discovery | `dht.py`, `lsd.py` | Best-effort DHT and local peer discovery; peers arrive through a callback. |
 | Streaming | `streaming.py` | HTTP Range server for seekable media playback. |
+| Presentation | `ui.py` | Rich terminal dashboard (status + logs) used by the CLI. |
 | Coordination | `torrenthandler.py` | Wires the layers together and exposes the public engine/CLI API. |
 
 Lower layers do not import the coordinator. `TorrentHandler` remains the public entry point, and re-exports `PieceManager`, `PeerConnection`, and `BLOCK_SIZE` for compatibility with existing integrations.
@@ -72,6 +73,7 @@ Lower layers do not import the coordinator. `TorrentHandler` remains the public 
 - `dht.py` — minimal BEP-5 DHT node for peer discovery.
 - `lsd.py` — BEP-14 Local Service Discovery.
 - `streaming.py` — HTTP Range server for seekable file streaming.
+- `ui.py` — Rich terminal dashboard used by the CLI.
 - `config.py` — runtime configuration (ports, limits, discovery toggles, timeouts).
 - `tests/` — unit and end-to-end tests (local tracker/peer simulation).
 
@@ -121,8 +123,9 @@ data = handler.read_global_range(start=0, end=1024 * 1024)
 
 Main options in `config.py`:
 
-- `DOWNLOAD_PATH`, `TORRENT_PORT_RANGE`
+- `DOWNLOAD_PATH`, `TORRENT_PORT_RANGE`, `MAX_WORKERS`
 - `ENABLE_DHT`, `ENABLE_LSD`, `ENABLE_PEX`, `ENABLE_ENCRYPTED`, `ENABLE_PLAIN`
+- `LOG_MSE_ERRORS` (verbose MSE handshake diagnostics)
 - `REQUEST_BATCH`, `MAX_INFLIGHT`, `MAX_INFLIGHT_ENDGAME`, `PIECE_WINDOW`
 - `PEER_IDLE_DROP`, `MAX_TIMEOUT_PER_CONNECTION`
 - `STREAM_CHUNK_SIZE`, `STREAM_READ_TIMEOUT`, `STREAM_PREBUFFER_TIMEOUT`

@@ -37,6 +37,7 @@ Major rework of the project into a pure-Python BitTorrent engine intended for in
   - `storage.py` owns metadata parsing, file mapping, disk I/O, and resume progress;
   - `trackerclient.py` owns HTTP(S)/UDP announces and peer-list parsing;
   - `torrenthandler.py` remains the coordinator and CLI, and re-exports `PieceManager`, `PeerConnection`, and `BLOCK_SIZE`.
+- **Presentation layer (`ui.py`)** separated as a reusable Rich dashboard component (status provider + log buffer + refresh worker) while keeping the existing CLI contract.
 - **`handshakehandler.py`** rewritten:
   - clearer plain handshake flow;
   - pure-Python MSE/PE (Diffie-Hellman 768-bit MODP MSE prime, SHA-1, RC4) with VC/PadB synchronization;
