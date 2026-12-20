@@ -1,7 +1,7 @@
-"""BEP-14 local peer discovery (multicast).
+"""BEP-14 local peer discovery over multicast.
 
-Announces the torrent on the LAN multicast group and reports peers seen for the
-same info hash.  Best-effort: multicast is often blocked, so every failure is
+The node announces the torrent on the LAN multicast group and reports peers
+seen for the same info hash.  Multicast is often blocked, so every failure is
 silently ignored.
 """
 
@@ -28,20 +28,26 @@ class LocalPeerDiscovery:
         self.thread = None
         self._last_announce = 0.0
 
+    # -- lifecycle -------------------------------------------------------
     def start(self):
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock = socket.socket(
+                socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP
+            )
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
             except OSError:
                 pass
-            s.bind(("", self.lsd_port))
-            mreq = struct.pack("4s4s", socket.inet_aton(self.group),
-                               socket.inet_aton("0.0.0.0"))
-            s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-            s.settimeout(1.0)
-            self.sock = s
+            sock.bind(("", self.lsd_port))
+            membership = struct.pack(
+                "4s4s",
+                socket.inet_aton(self.group),
+                socket.inet_aton("0.0.0.0"),
+            )
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
+            sock.settimeout(1.0)
+            self.sock = sock
         except OSError:
             self.sock = None
             return self
@@ -49,7 +55,7 @@ class LocalPeerDiscovery:
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
         self.announce()
-        self._log("[cyan]LSD active on 239.192.152.143:6771[/]")
+        self._log(f"[cyan]LSD active on {self.group}:{self.lsd_port}[/]")
         return self
 
     def stop(self):
@@ -68,6 +74,7 @@ class LocalPeerDiscovery:
             except Exception:
                 pass
 
+    # -- announce / receive ----------------------------------------------
     def announce(self):
         sock = self.sock
         if sock is None:

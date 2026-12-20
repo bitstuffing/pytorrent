@@ -8,17 +8,19 @@ The project started as a small learning experiment and has been rebuilt into a r
 
 - Provide a BitTorrent engine that can be integrated into other Python applications.
 - Keep the implementation readable and easy to modify.
-- Prefer pure-Python components where practical (including the MSE/PE crypto path).
+- Prefer pure-Python components where practical, including the MSE/PE crypto path.
+- Keep networking, storage, scheduling, and presentation concerns separate.
 
 ## What It Provides
 
 - **Torrent parsing** from `.torrent` files (single-file and multi-file torrents).
 - **Piece/block engine** with SHA-1 verification, resume via `download.progress`, and contiguous file writes in the download directory.
-- **Seek-aware downloading**: `PieceManager.set_cursor_for_byte(...)` prioritizes pieces around a byte offset. This is used by the HTTP streaming server so seeks download the requested region first.
+- **Seek-aware downloading**: `PieceManager.set_cursor_for_byte(...)` prioritizes pieces around a byte offset. The HTTP streaming server uses this so seeks download the requested region first.
 - **Peer wire protocol (BEP-3)**: handshake, bitfield, have, interested/not-interested, choke/unchoke, request/piece, and basic seeding of completed pieces.
 - **Pipelined block requests** per peer, with a larger in-flight window during endgame.
 - **Peer discovery**:
-  - HTTP(S) and UDP trackers (from the `.torrent` announce/announce-list, plus a configurable tracker list).
+  - HTTP(S) and UDP trackers from the `.torrent` announce/announce-list plus a configurable tracker list.
+  - Dynamic `numwant` and faster re-announces while the swarm is peer-starved.
   - DHT (BEP-5) over UDP for peer discovery.
   - Local Service Discovery (BEP-14) over multicast on the local network.
   - Peer Exchange (PEX, BEP-10/BEP-11 `ut_pex`) when peers support the extension protocol.
@@ -26,6 +28,24 @@ The project started as a small learning experiment and has been rebuilt into a r
 - **Message Stream Encryption / Protocol Encryption (MSE/PE)** for outgoing connections (Diffie-Hellman 768-bit + RC4, pure Python), with fallback to the plain handshake.
 - **HTTP Range streaming server** (`streaming.py`) that exposes torrent files as seekable HTTP endpoints for players such as `ffmpeg` or VLC.
 - **Simple CLI** for download-only mode or local HTTP streaming.
+
+## Architecture
+
+The engine is organized as a small set of cooperating layers:
+
+| Layer | Module | Responsibility |
+|---|---|---|
+| Configuration | `config.py` | Ports, limits, timeouts, and feature toggles. |
+| Handshake | `handshakehandler.py` | Plain handshake and pure-Python MSE/PE. |
+| Scheduling | `piecemanager.py` | Piece/block state, verification bookkeeping, and seek-aware request selection. |
+| Storage | `storage.py` | Torrent metadata parsing, file mapping, disk I/O, and resume progress. |
+| Trackers | `trackerclient.py` | HTTP(S) and UDP announces plus peer-list parsing. |
+| Peer session | `peerconnection.py` | One BEP-3 wire-protocol session, including BEP-10/BEP-11 helpers. |
+| Discovery | `dht.py`, `lsd.py` | Best-effort DHT and local peer discovery; peers arrive through a callback. |
+| Streaming | `streaming.py` | HTTP Range server for seekable media playback. |
+| Coordination | `torrenthandler.py` | Wires the layers together and exposes the public engine/CLI API. |
+
+Lower layers do not import the coordinator. `TorrentHandler` remains the public entry point, and re-exports `PieceManager`, `PeerConnection`, and `BLOCK_SIZE` for compatibility with existing integrations.
 
 ## Supported Protocols (Brief)
 
@@ -36,13 +56,18 @@ The project started as a small learning experiment and has been rebuilt into a r
 | **BEP-10 (Extension protocol)** | Negotiates peer extensions after the handshake (`ut_pex` is advertised/supported when enabled). |
 | **BEP-11 (PEX / `ut_pex`)** | Exchanges known peer addresses with compatible peers to discover more swarm members. |
 | **BEP-14 (Local Service Discovery)** | Multicast announces on the LAN to discover peers running the same torrent locally. |
+| **BEP-15 (UDP tracker)** | Best-effort UDP connect/announce requests with compact IPv4 peer lists. |
 | **MSE/PE (Message Stream Encryption / Protocol Encryption)** | Obfuscates/encrypts the peer stream for outgoing connections. Implemented with stdlib crypto primitives (SHA-1, RC4, DH 768-bit MODP, MSE prime). |
-| **HTTP/UDP tracker announce** | Announces to HTTP(S) and UDP trackers (BEP-15 style) and parses compact/non-compact peer lists. |
+| **HTTP/UDP tracker announce** | Announces to HTTP(S) and UDP trackers and parses compact/non-compact peer lists. |
 | **HTTP Range (streaming layer)** | Serves torrent data over HTTP with `Range` support so media players can seek. |
 
 ## Project Layout
 
-- `torrenthandler.py` — main engine: `PieceManager`, `PeerConnection`, `TorrentHandler`, and CLI entry point.
+- `torrenthandler.py` — public coordinator (`TorrentHandler`) and CLI entry point.
+- `piecemanager.py` — `PieceManager` piece/block state and seek-aware request selection.
+- `peerconnection.py` — `PeerConnection` peer wire-protocol session.
+- `storage.py` — torrent metadata parsing, file storage, and resume progress.
+- `trackerclient.py` — HTTP(S)/UDP tracker announce client and peer parsing.
 - `handshakehandler.py` — plain handshake and MSE/PE handshake implementation.
 - `dht.py` — minimal BEP-5 DHT node for peer discovery.
 - `lsd.py` — BEP-14 Local Service Discovery.
@@ -109,6 +134,8 @@ Main options in `config.py`:
 .venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
 .venv/bin/python tests/e2e_pure.py
 ```
+
+`tests/e2e_pure.py` runs an in-process seeder, tracker, downloader, and HTTP Range server. `tests/e2e_local.py` is an optional local test that uses `transmission-create` and `webtorrent-cli`.
 
 ## Limitations
 

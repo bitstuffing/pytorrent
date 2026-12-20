@@ -18,7 +18,8 @@ Major rework of the project into a pure-Python BitTorrent engine intended for in
 - **Best-effort peer discovery**:
   - minimal UDP DHT node (BEP-5, `dht.py`) with bootstrap and `get_peers`/`announce_peer`/`ping`;
   - Local Service Discovery multicast (BEP-14, `lsd.py`);
-  - HTTP tracker announces from `.torrent` announce/announce-list plus a configurable tracker list.
+  - HTTP(S) and UDP tracker announces (BEP-15) from `.torrent` announce/announce-list plus a configurable tracker list;
+  - dynamic `numwant` and faster re-announces while the swarm is peer-starved.
 - **Incoming peer connections**: TCP listener on a free port from `TORRENT_PORT_RANGE` accepting plain handshakes.
 - **HTTP streaming server** (`streaming.py`, `TorrentStreamServer`):
   - HTTP `Range` support for seeking;
@@ -30,6 +31,12 @@ Major rework of the project into a pure-Python BitTorrent engine intended for in
 - **Tests**: unit and end-to-end tests (`tests/test_units.py`, `tests/e2e_pure.py`, `tests/e2e_local.py`, local tracker helper).
 
 ### Changed
+- **Backend split into layers** while preserving the public API:
+  - `piecemanager.py` owns piece/block state and seek-aware scheduling;
+  - `peerconnection.py` owns one peer wire-protocol session;
+  - `storage.py` owns metadata parsing, file mapping, disk I/O, and resume progress;
+  - `trackerclient.py` owns HTTP(S)/UDP announces and peer-list parsing;
+  - `torrenthandler.py` remains the coordinator and CLI, and re-exports `PieceManager`, `PeerConnection`, and `BLOCK_SIZE`.
 - **`handshakehandler.py`** rewritten:
   - clearer plain handshake flow;
   - pure-Python MSE/PE (Diffie-Hellman 768-bit MODP MSE prime, SHA-1, RC4) with VC/PadB synchronization;
@@ -40,7 +47,7 @@ Major rework of the project into a pure-Python BitTorrent engine intended for in
 - **`requirements.txt`**: added `requests`.
 
 ### Known limitations
-- HTTP trackers only (no UDP tracker protocol).
+- UDP tracker support is best-effort (compact IPv4 peers; no scrape/auth extensions).
 - DHT/LSD/PEX are best-effort and cannot recover a dead or firewalled swarm.
 - No magnet metadata download (`.torrent` file required).
 - MSE/PE is best-effort; incoming connections are plain only.

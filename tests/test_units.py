@@ -4,16 +4,22 @@ import hashlib
 import os
 import struct
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
+import bencodepy  # noqa: E402
+import config  # noqa: E402
 from handshakehandler import RC4State  # noqa: E402
 from rich.console import Console  # noqa: E402
+from storage import TorrentStorage, parse_torrent  # noqa: E402
 from streaming import parse_range  # noqa: E402
 from torrenthandler import BLOCK_SIZE, PieceManager, TorrentHandler  # noqa: E402
+from trackerclient import parse_peers  # noqa: E402
 
 
 class FakeSocket:
@@ -207,6 +213,151 @@ class PiecePickerTest(unittest.TestCase):
         pm = PieceManager(3, 1000, 2100, b"\x00" * 60)
         self.assertEqual([pm.piece_size(i) for i in range(3)], [1000, 1000, 100])
         self.assertEqual(pm.block_count(2), 1)
+
+
+def make_torrent(directory, data, piece_length=4):
+    pieces = b"".join(
+        hashlib.sha1(data[i:i + piece_length]).digest()
+        for i in range(0, len(data), piece_length)
+    )
+    info = {
+        b"name": b"payload.bin",
+        b"piece length": piece_length,
+        b"length": len(data),
+        b"pieces": pieces,
+    }
+    torrent = {
+        b"announce": b"http://127.0.0.1:6969/announce",
+        b"info": info,
+    }
+    path = os.path.join(directory, "payload.torrent")
+    with open(path, "wb") as f:
+        f.write(bencodepy.encode(torrent))
+    return path, hashlib.sha1(bencodepy.encode(info)).digest()
+
+
+class StorageTest(unittest.TestCase):
+    def test_parse_torrent_and_storage_roundtrip(self):
+        data = b"0123456789"
+        with tempfile.TemporaryDirectory() as tmp:
+            path, info_hash = make_torrent(tmp, data)
+            info = parse_torrent(path)
+            self.assertEqual(info["info_hash"], info_hash)
+            self.assertEqual(info["name"], "payload.bin")
+            self.assertEqual(info["length"], len(data))
+            self.assertEqual(info["trackers"], ["http://127.0.0.1:6969/announce"])
+
+            storage = TorrentStorage(info, os.path.join(tmp, "downloads"))
+            file = info["files"][0]
+            self.assertEqual(
+                file["full_path"],
+                os.path.join(storage.directory, "payload.bin"),
+            )
+            self.assertEqual(os.path.getsize(file["full_path"]), len(data))
+
+            for index in range(3):
+                start = index * 4
+                storage.write_piece(index, 4, data[start:start + 4])
+            self.assertEqual(storage.read_global_range(0, len(data)), data)
+
+            self.assertIsNone(storage.load_progress(3))
+            storage.save_progress([0, 2])
+            self.assertEqual(storage.load_progress(3), {0, 2})
+
+
+class TorrentHandlerContractTest(unittest.TestCase):
+    def test_public_reexports(self):
+        from peerconnection import PeerConnection
+        from piecemanager import PieceManager as LowerPieceManager
+
+        self.assertIs(PieceManager, LowerPieceManager)
+        self.assertEqual(BLOCK_SIZE, 2 ** 14)
+        self.assertTrue(PeerConnection)
+
+    def test_status_progress_and_read_ranges(self):
+        data = b"abcdefghijkl"
+        with tempfile.TemporaryDirectory() as tmp:
+            path, info_hash = make_torrent(tmp, data)
+            with patch.object(config, "DOWNLOAD_PATH", os.path.join(tmp, "downloads")):
+                handler = TorrentHandler(path, console=Console())
+                try:
+                    self.assertEqual(handler.info_hash, info_hash)
+                    self.assertEqual(handler.total_pieces, 3)
+                    for index in range(3):
+                        start = index * 4
+                        handler.write_piece(index, data[start:start + 4])
+                        handler.pm.mark_verified(index)
+
+                    self.assertEqual(handler.read_global_range(0, len(data)), data)
+                    self.assertEqual(
+                        handler.read_file_range(0, 0, len(data)), data
+                    )
+                    handler.save_progress()
+                    self.assertTrue(os.path.exists(handler.progress_file))
+
+                    table = handler.status_table()
+                    self.assertEqual(len(table.columns), 6)
+                    self.assertEqual(table.row_count, 1)
+                finally:
+                    handler.stop()
+
+
+class TrackerParsingTest(unittest.TestCase):
+    def test_compact_peers(self):
+        blob = b"\x01\x02\x03\x04" + (6881).to_bytes(2, "big")
+        self.assertEqual(parse_peers(blob), [("1.2.3.4", 6881)])
+
+    def test_dictionary_peers(self):
+        field = [{b"ip": b"5.6.7.8", b"port": 51413}]
+        self.assertEqual(parse_peers(field), [("5.6.7.8", 51413)])
+
+    def test_invalid_peers(self):
+        self.assertEqual(parse_peers(None), [])
+        self.assertEqual(parse_peers(b"\x01\x02"), [])
+
+
+class _FakeTracker:
+    interval = 1800.0
+
+    def __init__(self):
+        self.calls = []
+
+    def announce(self, trackers, **kwargs):
+        self.calls.append((trackers, kwargs))
+        return [("127.0.0.1", 6881)]
+
+
+class _FakePeer:
+    def __init__(self, key):
+        self.key = key
+        self.alive = True
+
+    def close(self):
+        self.alive = False
+
+
+class AnnounceTest(unittest.TestCase):
+    def test_numwant_increases_when_peer_starved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _ = make_torrent(tmp, b"data")
+            with patch.object(config, "DOWNLOAD_PATH", os.path.join(tmp, "downloads")):
+                handler = TorrentHandler(path, console=Console())
+                try:
+                    tracker = _FakeTracker()
+                    handler._trackers = tracker
+
+                    self.assertEqual(handler.announce(), [("127.0.0.1", 6881)])
+                    self.assertEqual(tracker.calls[-1][1]["numwant"], 100)
+                    self.assertEqual(tracker.calls[-1][1]["event"], "started")
+
+                    for i in range(3):
+                        peer = _FakePeer((f"10.0.0.{i}", 6881))
+                        handler.peers[peer.key] = peer
+                    handler.announce(event=None)
+                    self.assertEqual(tracker.calls[-1][1]["numwant"], 80)
+                    self.assertNotIn("event", tracker.calls[-1][1])
+                finally:
+                    handler.stop()
 
 
 if __name__ == "__main__":

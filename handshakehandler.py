@@ -1,3 +1,10 @@
+"""BitTorrent plain handshake and MSE/PE encrypted handshake.
+
+The MSE/PE implementation uses only the standard library: 768-bit MODP
+Diffie-Hellman, SHA-1, and RC4.  PadB length is not transmitted, so the
+receiver searches for the encrypted VC as described by BEP-8.
+"""
+
 import hashlib
 import os
 import random
@@ -47,16 +54,10 @@ class RC4State:
 
 
 class HandshakeHandler:
-    """
-    BitTorrent handshake (plain) and MSE/PE encrypted handshake.
+    """BitTorrent handshake implementation shared by outgoing and incoming peers."""
 
-    MSE is implemented with stdlib only: 768-bit MODP Diffie-Hellman,
-    SHA-1 and RC4.  The VC synchronization (PadB length is unknown) follows
-    BEP-8: try every possible PadB length until the encrypted VC is found.
-    """
-
-    # 768-bit MODP prime used by MSE/PE (Oakley group 1).  Do not replace it
-    # with the RFC 3526 group: peers such as libtorrent and aria2 use this one.
+    # 768-bit MODP prime used by MSE/PE (Oakley group 1).  Peers such as
+    # libtorrent and aria2 use this exact group, not the RFC 3526 group.
     P_HEX = (
         "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B225"
         "14A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F"
@@ -64,10 +65,11 @@ class HandshakeHandler:
     )
     P_INT = int(P_HEX, 16)
     G_INT = 2
-    KEY_SIZE = 96          # 768-bit DH -> 96 bytes
-    MAX_PAD = 512          # PadA / PadB / PadC / PadD maximum
+    KEY_SIZE = 96          # 768-bit DH public key
+    MAX_PAD = 512          # maximum PadA / PadB / PadC / PadD
     VC = b"\x00" * 8
     BT_HANDSHAKE_LEN = 68  # 1 + 19 + 8 + info_hash(20) + peer_id(20)
+    PROTOCOL_NAME = b"BitTorrent protocol"
 
     def __init__(self, console, peer_ip=None, peer_port=None, enable_plain=True):
         self.console = console
@@ -88,31 +90,29 @@ class HandshakeHandler:
         with lock:
             stats[key] = stats.get(key, 0) + value
 
-    # ------------------------------------------------------------------
-    # Low-level socket helpers
-    # ------------------------------------------------------------------
-    def recv_exactly(self, s, num_bytes):
+    # -- socket helpers --------------------------------------------------
+    def recv_exactly(self, sock, num_bytes):
         buf = b""
         while len(buf) < num_bytes:
-            data = s.recv(num_bytes - len(buf))
+            data = sock.recv(num_bytes - len(buf))
             if not data:
                 return None
             buf += data
         return buf
 
-    def _recv_some(self, s, timeout=2.0, max_bytes=4096):
+    def _recv_some(self, sock, timeout=2.0, max_bytes=4096):
         try:
-            ready, _, _ = select.select([s], [], [], timeout)
+            ready, _, _ = select.select([sock], [], [], timeout)
         except (TypeError, ValueError, OSError):
-            # Support non-selectable stream objects (used in tests).
+            # Non-selectable stream objects are used by tests.
             try:
-                return s.recv(max_bytes)
+                return sock.recv(max_bytes)
             except OSError:
                 return None
         if not ready:
             return None
         try:
-            return s.recv(max_bytes)
+            return sock.recv(max_bytes)
         except OSError:
             return None
 
@@ -121,24 +121,27 @@ class HandshakeHandler:
         return "-PC0001-" + "".join(str(random.randint(0, 9)) for _ in range(12))
 
     @staticmethod
-    def sha1_bytes(x):
-        return hashlib.sha1(x).digest()
+    def sha1_bytes(value):
+        return hashlib.sha1(value).digest()
 
-    # ------------------------------------------------------------------
-    # Plain handshake
-    # ------------------------------------------------------------------
+    # -- plain handshake -------------------------------------------------
+    def _plain_message(self, info_hash):
+        reserved_bytes = bytearray(8)
+        reserved_bytes[5] = 0x10  # BEP-10 extension protocol
+        return (
+            bytes([19])
+            + self.PROTOCOL_NAME
+            + bytes(reserved_bytes)
+            + info_hash
+            + self.peer_id
+        )
+
     def plain_handshake(self, sock, info_hash, quiet=False):
         try:
             sock.settimeout(10)
-            protocol_name = b"BitTorrent protocol"
-            reserved_bytes = bytearray(8)
-            reserved_bytes[5] = 0x10  # BEP-10 extension protocol
-            handshake_message = (
-                bytes([19]) + protocol_name + bytes(reserved_bytes) + info_hash + self.peer_id
-            )
-
-            sock.sendall(handshake_message)
-            peer_handshake = self.recv_exactly(sock, len(handshake_message))
+            message = self._plain_message(info_hash)
+            sock.sendall(message)
+            peer_handshake = self.recv_exactly(sock, len(message))
             if not peer_handshake or peer_handshake[28:48] != info_hash:
                 self._inc_stat("plain_fail")
                 if not quiet:
@@ -158,28 +161,19 @@ class HandshakeHandler:
             return None
 
     def accept_plain(self, sock, info_hash):
-        """Server side of the BitTorrent handshake (peer connected to us).
+        """Server side of the BitTorrent handshake.
 
-        Returns the peer's extension-protocol flag (bool) on success, None on
+        Returns the peer's extension-protocol flag on success and ``None`` on
         failure.
         """
         try:
-            peer_handshake = self.recv_exactly(sock, 68)
+            peer_handshake = self.recv_exactly(sock, self.BT_HANDSHAKE_LEN)
             if not peer_handshake or peer_handshake[0] != 19:
                 return None
             if peer_handshake[28:48] != info_hash:
                 self.console.log("[red]Incoming handshake info hash mismatch[/]")
                 return None
-            protocol_name = b"BitTorrent protocol"
-            reserved_bytes = bytearray(8)
-            reserved_bytes[5] = 0x10  # BEP-10 extension protocol
-            sock.sendall(
-                bytes([19])
-                + protocol_name
-                + bytes(reserved_bytes)
-                + info_hash
-                + self.peer_id
-            )
+            sock.sendall(self._plain_message(info_hash))
             self.peer_ext = bool(peer_handshake[25] & 0x10)
             self.console.log("[green]Incoming handshake successful[/]")
             return self.peer_ext
@@ -187,11 +181,9 @@ class HandshakeHandler:
             self.console.log(f"[red]Error during incoming handshake: {e}[/]")
             return None
 
-    # ------------------------------------------------------------------
-    # MSE/PE encrypted handshake (pure Python)
-    # ------------------------------------------------------------------
+    # -- MSE/PE handshake ------------------------------------------------
     def _dh_private(self):
-        # 768-bit exponent; keep it in [2, p-2]
+        # Keep the exponent in [2, p-2].
         return secrets.randbits(self.KEY_SIZE * 8) % (self.P_INT - 3) + 2
 
     def _dh_public(self, private):
@@ -203,40 +195,37 @@ class HandshakeHandler:
 
     @staticmethod
     def _mse_hash(label, *parts):
-        data = label + b"".join(parts)
-        return hashlib.sha1(data).digest()
+        return hashlib.sha1(label + b"".join(parts)).digest()
 
-    def _mse_read_more(self, s, rc4_in, decrypted, needed):
+    def _mse_read_more(self, sock, rc4_in, decrypted, needed):
         while len(decrypted) < needed:
-            chunk = self._recv_some(s, timeout=3.0)
+            chunk = self._recv_some(sock, timeout=3.0)
             if not chunk:
                 raise RuntimeError("MSE stream closed while reading handshake")
             decrypted += rc4_in.crypt(chunk)
         return decrypted
 
-    def _mse_read_more_raw(self, s, payload, needed):
-        """Read payload that the peer selected to send in plaintext mode."""
+    def _mse_read_more_raw(self, sock, payload, needed):
+        """Read a payload the peer chose to send in plaintext mode."""
         while len(payload) < needed:
-            chunk = self._recv_some(s, timeout=3.0)
+            chunk = self._recv_some(sock, timeout=3.0)
             if not chunk:
                 raise RuntimeError("MSE stream closed while reading handshake")
             payload += chunk
         return payload
 
-    def _find_vc(self, s, rc4_in, timeout=10.0):
-        """
-        The peer sent ``Yb + PadB`` and PadB length is unknown.  Buffer bytes
-        and try every possible PadB length until the decrypted 8-byte VC
-        matches.  Validate the next header fields to avoid false VC matches.
-        Returns (padb_length, buffered_encrypted_bytes).
+    def _find_vc(self, sock, rc4_in, timeout=10.0):
+        """Locate the encrypted VC after the unknown-length PadB.
+
+        The peer sends ``Yb + PadB`` followed by encrypted handshake data.  The
+        method tries every possible PadB length and validates the following
+        header fields to reject false VC matches.  Returns
+        ``(padb_length, buffered_encrypted_bytes)``.
         """
         buf = b""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if len(buf) >= 8 + self.MAX_PAD + 14:
-                # Enough data to evaluate every possible PadB length.
-                pass
-            chunk = self._recv_some(s, timeout=0.5)
+            chunk = self._recv_some(sock, timeout=0.5)
             if chunk:
                 buf += chunk
 
@@ -250,8 +239,8 @@ class HandshakeHandler:
                     continue
                 crypto_select = int.from_bytes(decrypted[8:12], "big")
                 pad_d_len = int.from_bytes(decrypted[12:14], "big")
-                # Unknown bits are reserved for future versions and must be
-                # ignored; only the low two bits select the payload method.
+                # Reserved bits must be ignored; the low two bits select the
+                # payload method.
                 if (crypto_select & 0x03) not in (0x01, 0x02):
                     continue
                 if pad_d_len > self.MAX_PAD * 4:
@@ -263,33 +252,33 @@ class HandshakeHandler:
 
         raise RuntimeError("MSE VC not found (PadB synchronization failed)")
 
-    def encrypted_handshake(self, s, info_hash):
+    def encrypted_handshake(self, sock, info_hash):
         try:
-            s.settimeout(10)
-            # === 1) A -> B: Ya + PadA ===
+            sock.settimeout(10)
+
+            # 1) A -> B: Ya + PadA.
             private_key = self._dh_private()
             ya = self._dh_public(private_key)
-            # libtorrent and several other clients read the first 96 + 8
-            # bytes before deciding whether this is an MSE handshake.  Keep
-            # PadA non-trivial so they do not wait for more data forever.
+            # Keep PadA non-trivial: several clients read the first 96 + 8
+            # bytes before deciding whether this is an MSE handshake.
             pad_a = os.urandom(random.randint(8, self.MAX_PAD))
-            s.sendall(ya.to_bytes(self.KEY_SIZE, "big") + pad_a)
+            sock.sendall(ya.to_bytes(self.KEY_SIZE, "big") + pad_a)
 
-            # === 2) B -> A: Yb (+ PadB remains in the socket) ===
-            yb_bytes = self.recv_exactly(s, self.KEY_SIZE)
+            # 2) B -> A: Yb; PadB remains buffered in the socket.
+            yb_bytes = self.recv_exactly(sock, self.KEY_SIZE)
             if not yb_bytes:
                 raise RuntimeError("Failed to receive Yb")
             yb = int.from_bytes(yb_bytes, "big")
             shared = self._dh_shared(private_key, yb)
 
-            # === 3) A -> B: req1 + (req2 xor req3) ===
+            # 3) A -> B: req1 + (req2 xor req3).
             req1 = self._mse_hash(b"req1", shared)
             req2 = self._mse_hash(b"req2", info_hash)
             req3 = self._mse_hash(b"req3", shared)
             req2_xor_req3 = bytes(a ^ b for a, b in zip(req2, req3))
-            s.sendall(req1 + req2_xor_req3)
+            sock.sendall(req1 + req2_xor_req3)
 
-            # Derive RC4 keys.  S must be padded to 96 bytes (BEP-8).
+            # Derive RC4 keys.  The shared secret is already padded to 96 bytes.
             key_a = self._mse_hash(b"keyA", shared, info_hash)
             key_b = self._mse_hash(b"keyB", shared, info_hash)
             rc4_out = RC4State(key_a)
@@ -297,13 +286,17 @@ class HandshakeHandler:
             rc4_out.discard(1024)
             rc4_in.discard(1024)
 
-            # === 4) A -> B: ENCRYPT(VC, crypto_provide, PadC, IA) ===
+            # 4) A -> B: ENCRYPT(VC, crypto_provide, PadC, IA).
             crypto_provide = struct.pack(">I", 0x03)  # RC4 or plaintext
             pad_c = os.urandom(random.randint(0, self.MAX_PAD))
-            protocol_name = b"BitTorrent protocol"
             reserved_bytes = b"\x00" * 8
-            ia = bytes([19]) + protocol_name + reserved_bytes + info_hash + self.peer_id
-
+            ia = (
+                bytes([19])
+                + self.PROTOCOL_NAME
+                + reserved_bytes
+                + info_hash
+                + self.peer_id
+            )
             message = (
                 self.VC
                 + crypto_provide
@@ -312,21 +305,21 @@ class HandshakeHandler:
                 + struct.pack(">H", len(ia))
                 + ia
             )
-            s.sendall(rc4_out.crypt(message))
+            sock.sendall(rc4_out.crypt(message))
 
-            # === 5) B -> A: ENCRYPT(VC, crypto_select, PadD, IB) ===
-            # PadB is unencrypted and its length is unknown; search for VC.
-            padb_len, encrypted = self._find_vc(s, rc4_in)
+            # 5) B -> A: ENCRYPT(VC, crypto_select, PadD, IB).
+            padb_len, encrypted = self._find_vc(sock, rc4_in)
             if getattr(config, "LOG_MSE_ERRORS", True):
-                self.console.log(f"[cyan]MSE: synchronized after PadB={padb_len} bytes[/]")
+                self.console.log(
+                    f"[cyan]MSE: synchronized after PadB={padb_len} bytes[/]"
+                )
 
-            # Only the VC/crypto_select/len(PadD) header is encrypted with the
-            # handshake keys.  The payload that follows uses ENCRYPT2: RC4 for
-            # method 2, plaintext for method 1.  Decrypting a plaintext payload
-            # as RC4 produced a spurious "info_hash in IB does not match" and
-            # rejected otherwise valid peers.
+            # Only the header is encrypted with the handshake keys.  The
+            # payload uses ENCRYPT2: RC4 for method 2 and plaintext for
+            # method 1.  Decrypting a plaintext payload as RC4 would reject
+            # otherwise valid peers.
             header = rc4_in.crypt(encrypted[:14])
-            header = self._mse_read_more(s, rc4_in, header, 14)
+            header = self._mse_read_more(sock, rc4_in, header, 14)
 
             if header[:8] != self.VC:
                 raise RuntimeError("VC mismatch after decrypt")
@@ -337,23 +330,25 @@ class HandshakeHandler:
             max_pad_d = self.MAX_PAD * 4
             if pad_d_len > max_pad_d:
                 self.console.log(
-                    f"[yellow]PadD={pad_d_len} > {max_pad_d}; falling back to plain[/]"
+                    f"[yellow]PadD={pad_d_len} > {max_pad_d}; "
+                    "falling back to plain[/]"
                 )
                 return None
             if method not in (0x01, 0x02):
-                raise RuntimeError(f"No supported encryption method: 0x{crypto_select:08x}")
+                raise RuntimeError(
+                    f"No supported encryption method: 0x{crypto_select:08x}"
+                )
 
-            # IB is the peer's BitTorrent handshake.  It is not length-prefixed:
-            # the first byte is 19, then "BitTorrent protocol" and 48 more bytes.
+            # IB is the peer's BitTorrent handshake; it is not length-prefixed.
             payload = encrypted[14:]
             if method == 0x02:
                 payload = rc4_in.crypt(payload)
                 payload = self._mse_read_more(
-                    s, rc4_in, payload, pad_d_len + self.BT_HANDSHAKE_LEN
+                    sock, rc4_in, payload, pad_d_len + self.BT_HANDSHAKE_LEN
                 )
             else:
                 payload = self._mse_read_more_raw(
-                    s, payload, pad_d_len + self.BT_HANDSHAKE_LEN
+                    sock, payload, pad_d_len + self.BT_HANDSHAKE_LEN
                 )
 
             ib = payload[pad_d_len:pad_d_len + self.BT_HANDSHAKE_LEN]

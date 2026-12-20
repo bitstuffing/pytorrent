@@ -1,13 +1,13 @@
 """Minimal BEP-5 DHT node used for peer discovery.
 
-The node is deliberately small: it keeps a flat routing table of recently seen
-nodes, answers ``ping``/``find_node``/``get_peers``/``announce_peer`` and issues
-``get_peers`` lookups for the torrent info hash.  It never stores or serves
-peer lists for other info hashes; announce_peer is accepted and acknowledged so
-that other nodes keep us in their tables.
+The node keeps a flat routing table of recently seen nodes, answers
+``ping``/``find_node``/``get_peers``/``announce_peer`` and issues ``get_peers``
+lookups for the torrent info hash.  It never serves peer lists for other info
+hashes; ``announce_peer`` is acknowledged so other nodes keep us in their
+tables.
 
-Everything is best-effort: any socket/bencode failure is swallowed so a broken
-DHT can never take down downloading/streaming.
+Every operation is best-effort: socket and bencode failures are swallowed so a
+broken DHT can never take down downloading or streaming.
 """
 
 import hashlib
@@ -41,11 +41,11 @@ class DhtNode:
     # -- lifecycle -------------------------------------------------------
     def start(self):
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("0.0.0.0", self.port))
-            s.settimeout(1.0)
-            self.sock = s
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("0.0.0.0", self.port))
+            sock.settimeout(1.0)
+            self.sock = sock
         except OSError:
             self.sock = None
             return self
@@ -72,7 +72,7 @@ class DhtNode:
             except Exception:
                 pass
 
-    # -- main loop -------------------------------------------------------
+    # -- receive loop ----------------------------------------------------
     def _loop(self):
         while not self.stop_event.is_set():
             sock = self.sock
@@ -86,11 +86,11 @@ class DhtNode:
             except OSError:
                 break
             try:
-                msg = bencodepy.decode(data)
+                message = bencodepy.decode(data)
             except Exception:
                 continue
             try:
-                self._handle(msg, addr)
+                self._handle(message, addr)
             except Exception:
                 continue
 
@@ -101,21 +101,21 @@ class DhtNode:
         self._last_lookup = now
         self.get_peers()
 
-    # -- queries ---------------------------------------------------------
+    # -- outgoing queries ------------------------------------------------
     def _query(self, addr, name, args):
-        msg = {
+        message = {
             b"t": os.urandom(2),
             b"y": b"q",
             b"q": name,
             b"a": args,
         }
-        self._send(addr, msg)
+        self._send(addr, message)
 
-    def _send(self, addr, msg):
+    def _send(self, addr, message):
         if self.sock is None:
             return
         try:
-            self.sock.sendto(bencodepy.encode(msg), addr)
+            self.sock.sendto(bencodepy.encode(message), addr)
         except Exception:
             pass
 
@@ -168,20 +168,19 @@ class DhtNode:
             b"implied_port": 0,
         })
 
-    # -- message handling ------------------------------------------------
-    def _handle(self, msg, addr):
-        if not isinstance(msg, dict):
+    # -- incoming messages -----------------------------------------------
+    def _handle(self, message, addr):
+        if not isinstance(message, dict):
             return
-        kind = msg.get(b"y")
+        kind = message.get(b"y")
         if kind == b"q":
-            self._handle_query(msg, addr)
+            self._handle_query(message, addr)
         elif kind == b"r":
-            self._handle_response(msg, addr)
+            self._handle_response(message, addr)
 
-    def _handle_query(self, msg, addr):
-        name = msg.get(b"q")
-        args = msg.get(b"a", {})
-        token = msg.get(b"t", b"")
+    def _handle_query(self, message, addr):
+        name = message.get(b"q")
+        token = message.get(b"t", b"")
         if name == b"ping":
             self._reply(addr, token, {b"id": self.node_id})
         elif name == b"find_node":
@@ -198,8 +197,8 @@ class DhtNode:
         elif name == b"announce_peer":
             self._reply(addr, token, {b"id": self.node_id})
 
-    def _handle_response(self, msg, addr):
-        body = msg.get(b"r", {})
+    def _handle_response(self, message, addr):
+        body = message.get(b"r", {})
         if not isinstance(body, dict):
             return
         if b"nodes" in body:
@@ -216,9 +215,11 @@ class DhtNode:
             self._tokens[addr[0]] = token
             self._announce(addr, token)
 
-    # -- table helpers ---------------------------------------------------
+    # -- routing table helpers -------------------------------------------
     def _token(self, ip):
-        return hashlib.sha1(self._secret + ip.encode("utf-8", "ignore")).digest()[:4]
+        return hashlib.sha1(
+            self._secret + ip.encode("utf-8", "ignore")
+        ).digest()[:4]
 
     def _add_nodes(self, blob):
         if not isinstance(blob, bytes):
