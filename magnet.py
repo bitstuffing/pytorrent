@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 _HEX_HASH = re.compile(r"^[0-9a-fA-F]{40}$")
 _BASE32_HASH = re.compile(r"^[A-Za-z2-7]{32}$")
+_BTMH_HEX = re.compile(r"^[0-9a-fA-F]{68}$")  # multihash prefix 1220 + 64 hex sha256
 
 
 class MagnetInfo(dict):
@@ -50,6 +51,26 @@ def _parse_btih(value):
     return None
 
 
+def _parse_btmh(value):
+    # Parse a v2 multihash magnet (urn:btmh:1220<sha256-hex>).
+    # Returns (truncated_20_bytes, full_32_bytes) or None.
+    text = value.strip()
+    if text[:9].lower() != "urn:btmh:":
+        return None
+    payload = text[9:]
+    if not _BTMH_HEX.match(payload):
+        return None
+    try:
+        raw = bytes.fromhex(payload)
+    except ValueError:
+        return None
+    # multihash: 0x12 (sha2-256) + 0x20 (32 bytes)
+    if len(raw) == 34 and raw[0] == 0x12 and raw[1] == 0x20:
+        full = raw[2:]
+        return full[:20], full
+    return None
+
+
 def parse_magnet(uri):
     """Parse a magnet URI into an info hash, display name, and trackers."""
     if not isinstance(uri, str):
@@ -63,12 +84,17 @@ def parse_magnet(uri):
     params = parse_qs(parsed.query, keep_blank_values=False)
 
     info_hash = None
+    info_hash_v2 = None
     for candidate in params.get("xt", []):
+        parsed_v2 = _parse_btmh(candidate)
+        if parsed_v2 is not None:
+            info_hash, info_hash_v2 = parsed_v2
+            break
         info_hash = _parse_btih(candidate)
         if info_hash is not None:
             break
     if info_hash is None:
-        raise ValueError("magnet URI does not contain a btih info hash")
+        raise ValueError("magnet URI does not contain a supported btih/btmh info hash")
 
     raw_name = None
     for candidate in params.get("dn", []):
@@ -89,6 +115,7 @@ def parse_magnet(uri):
     return MagnetInfo(
         uri=text,
         info_hash=info_hash,
+        info_hash_v2=info_hash_v2,
         name=display_name,
         display_name=display_name,
         dn=raw_name,

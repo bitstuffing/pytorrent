@@ -8,7 +8,9 @@ from types import MappingProxyType
 from rich.console import Console
 
 import config
+import session as session_state
 from ratelimiter import CompositeRateLimiter, RateLimiter
+from utp import UTPListener
 from settings import CLI_ALIASES, Settings
 from torrenthandler import TorrentHandler, _kbps_to_bytes
 
@@ -32,6 +34,8 @@ class TorrentManager:
         self.settings.clamp()
         self.console = console or Console()
         self._lock = threading.RLock()
+        self._connection_lock = threading.Lock()
+        self._connection_count = 0
         self._handlers = {}
         self._records = {}
         self._torrent_limiters = {}
@@ -46,6 +50,8 @@ class TorrentManager:
         self.upload_limiter = RateLimiter(
             _kbps_to_bytes(self.settings.upload_rate_limit_kbps)
         )
+        self._utp_listener = None
+        self._utp_accept_thread = None
 
     @property
     def global_download_limiter(self):
@@ -76,7 +82,97 @@ class TorrentManager:
     def _rate_bytes(self, value):
         return _kbps_to_bytes(value)
 
-    def add(self, path, file_index=None, download_only=False, paused=False):
+    # -- shared connection budget ----------------------------------------
+    def try_acquire_connection(self):
+        """Reserve one slot of the manager-wide connection budget."""
+        limit = max(1, int(self.settings.max_total_connections))
+        with self._connection_lock:
+            if self._connection_count >= limit:
+                return False
+            self._connection_count += 1
+            return True
+
+    def release_connection(self, count=1):
+        """Return reserved connection slots to the budget."""
+        try:
+            count = max(0, int(count))
+        except (TypeError, ValueError):
+            count = 0
+        with self._connection_lock:
+            self._connection_count = max(0, self._connection_count - count)
+            return self._connection_count
+
+    def active_connections(self):
+        with self._connection_lock:
+            return self._connection_count
+
+    def _ensure_utp_listener(self):
+        if self._utp_listener is not None:
+            return self._utp_listener
+        if not getattr(self.settings, "enable_utp", getattr(config, "ENABLE_UTP", False)):
+            return None
+        port = int(getattr(self.settings, "utp_port", 0) or 0)
+        if port <= 0:
+            port = config.TORRENT_PORT_RANGE[0]
+        try:
+            listener = UTPListener(port=port).start()
+        except OSError as exc:
+            self.console.log(f"[yellow]Shared uTP listener unavailable on UDP {port}: {exc}[/]")
+            return None
+        self._utp_listener = listener
+        self._utp_accept_thread = threading.Thread(
+            target=self._accept_utp_loop, daemon=True, name="pytorrent-utp-accept"
+        )
+        self._utp_accept_thread.start()
+        self.console.log(f"[cyan]Shared uTP listener on UDP {listener.port}[/]")
+        return listener
+
+    def _accept_utp_loop(self):
+        listener = self._utp_listener
+        while listener is not None and not self.stop_event.is_set():
+            adapter = listener.accept(timeout=0.5)
+            if adapter is None:
+                continue
+            threading.Thread(
+                target=self._route_utp_connection,
+                args=(adapter,),
+                daemon=True,
+            ).start()
+
+    def _route_utp_connection(self, adapter):
+        try:
+            adapter.settimeout(10)
+            # Read BitTorrent handshake
+            buf = b""
+            while len(buf) < 68:
+                chunk = adapter.recv(68 - len(buf))
+                if not chunk:
+                    adapter.close()
+                    return
+                buf += chunk
+            if buf[0] != 19:
+                adapter.close()
+                return
+            info_hash = buf[28:48]
+            handler = None
+            with self._lock:
+                for record in self._records.values():
+                    allowed = getattr(record.handler, "allowed_info_hashes", None) or [record.handler.info_hash]
+                    if info_hash in allowed:
+                        handler = record.handler
+                        break
+            if handler is None:
+                adapter.close()
+                return
+            handler.accept_utp_socket(adapter, buf, adapter.getpeername())
+        except Exception:
+            try:
+                adapter.close()
+            except Exception:
+                pass
+
+    def add(self, path, file_index=None, download_only=False, paused=False,
+            sequential=None):
         per_download = RateLimiter(
             self._rate_bytes(self.settings.download_rate_limit_kbps)
         )
@@ -94,11 +190,13 @@ class TorrentManager:
             download_limiter=download,
             upload_limiter=upload,
             manager=self,
+            sequential=sequential,
         )
         handler.per_torrent_download_limiter = per_download
         handler.per_torrent_upload_limiter = per_upload
         handler.file_index = file_index
         handler.download_only = bool(download_only)
+        handler._external_utp_listener = True
         with self._lock:
             torrent_id = self._unique_id(handler.id)
             handler.id = torrent_id
@@ -171,6 +269,7 @@ class TorrentManager:
             self.stop_event.clear()
             if self._started_at is None:
                 self._started_at = monotonic()
+            self._ensure_utp_listener()
             self._promote_queued_locked()
             if self._monitor_thread is None or not self._monitor_thread.is_alive():
                 self._monitor_thread = threading.Thread(
@@ -188,6 +287,10 @@ class TorrentManager:
             records = list(self._records.values())
             monitor = self._monitor_thread
             self._monitor_thread = None
+            utp_listener = self._utp_listener
+            utp_thread = self._utp_accept_thread
+            self._utp_listener = None
+            self._utp_accept_thread = None
         for record in records:
             handler = record.handler
             if record.started or handler._started_at is not None:
@@ -196,6 +299,17 @@ class TorrentManager:
                 except Exception:
                     pass
             record.started = False
+        if utp_listener is not None:
+            try:
+                utp_listener.stop()
+            except Exception:
+                pass
+        if (
+            utp_thread is not None
+            and utp_thread is not threading.current_thread()
+            and utp_thread.is_alive()
+        ):
+            utp_thread.join(timeout=1.0)
         if (
             monitor is not None
             and monitor is not threading.current_thread()
@@ -295,6 +409,77 @@ class TorrentManager:
     def save_settings(self, path=None):
         return self.settings.save(path)
 
+    # -- sequential mode -------------------------------------------------
+    def _handler_for(self, torrent_id):
+        if torrent_id is None:
+            torrent_id = self.selected_id
+        with self._lock:
+            return self._handlers.get(torrent_id)
+
+    def set_sequential(self, torrent_id=None, enabled=True):
+        handler = self._handler_for(torrent_id)
+        if handler is None:
+            return False
+        setter = getattr(handler, "set_sequential", None)
+        if not callable(setter):
+            return False
+        setter(enabled)
+        return True
+
+    def toggle_sequential(self, torrent_id=None):
+        handler = self._handler_for(torrent_id)
+        if handler is None:
+            return False
+        toggler = getattr(handler, "toggle_sequential", None)
+        if not callable(toggler):
+            return False
+        toggler()
+        return True
+
+    # -- session persistence ---------------------------------------------
+    def _session_target(self, path=None):
+        if path:
+            return path
+        configured = getattr(self.settings, "session_path", None)
+        if configured:
+            return configured
+        return session_state.DEFAULT_SESSION_PATH
+
+    def save_session(self, path=None):
+        """Write the current torrents and their state as a JSON session."""
+        target = self._session_target(path)
+        with self._lock:
+            items = list(self._records.items())
+        torrents = []
+        for _torrent_id, record in items:
+            handler = record.handler
+            torrents.append({
+                "source": record.path,
+                "paused": bool(record.user_paused),
+                "sequential": bool(getattr(handler, "sequential", False)),
+                "file_index": record.file_index,
+                "download_only": bool(record.download_only),
+            })
+        return session_state.save_session(
+            target, torrents, settings_path=self.settings.config_path
+        )
+
+    def load_session(self, path=None):
+        """Add torrents recorded in a session file and return their ids."""
+        target = self._session_target(path)
+        data = session_state.load_session(target)
+        added = []
+        for entry in data.get("torrents", []):
+            torrent_id = self.add(
+                entry["source"],
+                file_index=entry.get("file_index"),
+                download_only=bool(entry.get("download_only", False)),
+                paused=bool(entry.get("paused", False)),
+                sequential=bool(entry.get("sequential", False)),
+            )
+            added.append(torrent_id)
+        return added
+
     def get_handler(self, torrent_id):
         with self._lock:
             return self._handlers.get(torrent_id)
@@ -355,7 +540,9 @@ class TorrentManager:
             settings_dict = self.settings.to_dict()
             started_at = self._started_at
             handler_ids = set(self._handlers)
+            selected_handler = self._handlers.get(selected)
         downloads = []
+        modes = {}
         total_download_rate = 0
         total_upload_rate = 0
         total_downloaded = 0
@@ -370,6 +557,11 @@ class TorrentManager:
             entry["error"] = self._record_error(record)
             entry["selected"] = torrent_id == selected
             downloads.append(entry)
+            modes[torrent_id] = getattr(
+                handler, "mode_name",
+                "Sequential" if getattr(handler, "sequential", False)
+                else "Streaming",
+            )
             total_download_rate += entry["download_rate"]
             total_upload_rate += entry["upload_rate"]
             total_downloaded += entry["downloaded"]
@@ -381,6 +573,21 @@ class TorrentManager:
             if started_at is not None else 0.0
         )
         selected_id = selected if selected in handler_ids else None
+        if selected_id is None:
+            selected_handler = None
+        if selected_handler is not None:
+            selected_sequential = bool(getattr(selected_handler, "sequential", False))
+            selected_mode = getattr(
+                selected_handler, "mode_name",
+                "Sequential" if selected_sequential else "Streaming",
+            )
+        else:
+            selected_sequential = False
+            selected_mode = "-"
+        ratio = (
+            total_uploaded / float(total_downloaded)
+            if total_downloaded > 0 else 0.0
+        )
         return {
             "schema": 1,
             "global": {
@@ -395,4 +602,10 @@ class TorrentManager:
             "downloads": downloads,
             "settings": settings_dict,
             "selected_id": selected_id,
+            "sequential": selected_sequential,
+            "mode": selected_mode,
+            "modes": modes,
+            "ratio": ratio,
+            "session_path": getattr(self.settings, "session_path", ""),
+            "connections": self.active_connections(),
         }

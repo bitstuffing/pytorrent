@@ -23,14 +23,16 @@ from rich.table import Table
 
 import config
 import metadata as metadata_exchange
+import session as session_state
 from handshakehandler import HandshakeHandler
 from magnet import is_magnet, parse_magnet
 from peerconnection import PeerConnection
 from piecemanager import BLOCK_SIZE, PieceManager
 from ratelimiter import RateLimiter
 from settings import Settings
-from storage import TorrentStorage, decode, parse_info_dict, parse_torrent
+from storage import TorrentStorage, build_v2_piece_hashes, decode, parse_info_dict, parse_torrent
 from trackerclient import TrackerClient, parse_peers
+from utp import UTPListener
 
 sys.set_int_max_str_digits(10000)
 
@@ -76,6 +78,19 @@ class _PendingPieceManager:
         self.requested = {}
         self.cursor_piece = 0
         self.endgame = False
+        self.sequential = False
+
+    @property
+    def mode_name(self):
+        return "Sequential" if self.sequential else "Streaming"
+
+    def set_sequential(self, enabled=True):
+        self.sequential = bool(enabled)
+        return self.sequential
+
+    def toggle_sequential(self):
+        self.sequential = not self.sequential
+        return self.sequential
 
     def is_complete(self):
         return False
@@ -124,10 +139,15 @@ class TorrentHandler(HandshakeHandler):
     """Coordinates a single torrent: metadata, peers, storage, and discovery."""
 
     def __init__(self, torrent_path, console=None, settings=None,
-                 download_limiter=None, upload_limiter=None, manager=None):
+                 download_limiter=None, upload_limiter=None, manager=None,
+                 sequential=None):
         self.console = console or Console()
         self.settings = settings if settings is not None else Settings.from_config(config)
         self.settings.clamp()
+        self._sequential = bool(
+            getattr(self.settings, "sequential", False)
+            if sequential is None else sequential
+        )
         handshake_kwargs = _supported_kwargs(
             HandshakeHandler, {"settings": self.settings}
         )
@@ -162,6 +182,10 @@ class TorrentHandler(HandshakeHandler):
             self.magnet = parse_magnet(torrent_path)
             self.torrent_info = None
             self.info_hash = self.magnet["info_hash"]
+            self.info_hash_v2 = self.magnet.get("info_hash_v2")
+            self.allowed_info_hashes = [self.info_hash]
+            if self.info_hash_v2:
+                self.allowed_info_hashes.append(self.info_hash_v2[:20])
             self.name = self.magnet["display_name"]
             self.id = _make_id(self.name, self.info_hash)
             self._magnet_trackers = list(self.magnet["trackers"])
@@ -173,14 +197,24 @@ class TorrentHandler(HandshakeHandler):
             self.file_lock = None
             self.progress_file = None
             self.pm = _PendingPieceManager()
+            self.pm.set_sequential(self._sequential)
         else:
             self.torrent_info = self.parse_torrent_file(torrent_path)
             self.info_hash = self.torrent_info["info_hash"]
+            self.info_hash_v2 = self.torrent_info.get("info_hash_v2")
+            self.allowed_info_hashes = []
+            for key in ("info_hash_v1", "info_hash_v2_truncated", "info_hash"):
+                value = self.torrent_info.get(key)
+                if value and value not in self.allowed_info_hashes:
+                    self.allowed_info_hashes.append(value)
             self.name = self.torrent_info["name"]
             self.id = _make_id(self.name, self.info_hash)
             self.piece_length = self.torrent_info["piece_length"]
             self.total_length = self.torrent_info["length"]
-            self.total_pieces = len(self.torrent_info["pieces"]) // 20
+            pieces_hashes, total_pieces, padding_pieces, pieces_hashes_v2 = self._piece_hashes_for(
+                self.torrent_info
+            )
+            self.total_pieces = total_pieces
             self.storage = TorrentStorage(
                 self.torrent_info, self.settings.download_path
             )
@@ -192,20 +226,33 @@ class TorrentHandler(HandshakeHandler):
                 {
                     "settings": self.settings,
                     "piece_window": self.settings.piece_window,
+                    "sequential": self._sequential,
+                    "pieces_hashes_v2": pieces_hashes_v2,
                 },
             )
+            piece_length_space = self.torrent_info.get("piece_space_length") or self.total_length
             self.pm = PieceManager(
                 self.total_pieces,
                 self.piece_length,
-                self.total_length,
-                self.torrent_info["pieces"],
+                piece_length_space,
+                pieces_hashes,
                 **piece_kwargs,
             )
+            self.pm.set_sequential(self._sequential)
+            for idx in padding_pieces:
+                self.pm.mark_verified(idx)
             self._metadata_ready = True
             self._metadata_event.set()
         self.stop_event = threading.Event()
         self.peers = {}
         self.peers_lock = threading.Lock()
+        self._connection_lock = threading.Lock()
+        self._connection_count = 0
+        self._choke_lock = threading.Lock()
+        self._optimistic_key = None
+        self._optimistic_index = -1
+        self._next_optimistic_at = 0.0
+        self._completion_logged = False
         self._verified_since_save = 0
         self._download_thread = None
         self._scheduler_thread = None
@@ -250,6 +297,8 @@ class TorrentHandler(HandshakeHandler):
         self.lsd = None
         self._listen_socket = None
         self._accept_thread = None
+        self._utp_listener = None
+        self._utp_accept_thread = None
         self.load_progress()
 
     # -- metadata and files ----------------------------------------------
@@ -269,6 +318,40 @@ class TorrentHandler(HandshakeHandler):
         if self._metadata_ready and self._metadata_bytes is not None:
             return len(self._metadata_bytes)
         return self._metadata_size
+
+    # -- mode and ratio --------------------------------------------------
+    @property
+    def sequential(self):
+        pm = getattr(self, "pm", None)
+        return bool(getattr(pm, "sequential", getattr(self, "_sequential", False)))
+
+    def set_sequential(self, enabled=True):
+        """Enable or disable sequential piece selection for this torrent."""
+        self._sequential = bool(enabled)
+        pm = getattr(self, "pm", None)
+        setter = getattr(pm, "set_sequential", None)
+        if callable(setter):
+            setter(self._sequential)
+        return self.sequential
+
+    def toggle_sequential(self):
+        return self.set_sequential(not self.sequential)
+
+    @property
+    def mode_name(self):
+        return "Sequential" if self.sequential else "Streaming"
+
+    @property
+    def ratio(self):
+        """Share ratio (uploaded bytes / downloaded bytes), 0.0 when empty."""
+        try:
+            downloaded = self.pm.downloaded_bytes()
+        except Exception:
+            downloaded = 0
+        uploaded = int(getattr(self, "_uploaded_bytes", 0) or 0)
+        if downloaded <= 0:
+            return 0.0
+        return uploaded / float(downloaded)
 
     def get_metadata_bytes(self):
         return self._metadata_bytes if self._metadata_ready else None
@@ -369,7 +452,7 @@ class TorrentHandler(HandshakeHandler):
                     self._metadata_pieces[i] for i in range(total_pieces)
                 )
                 if (len(raw) != self._metadata_size
-                        or hashlib.sha1(raw).digest() != self.info_hash):
+                        or not self._metadata_hash_matches(raw)):
                     self._metadata_pieces.clear()
                     self._metadata_inflight.clear()
                     mismatch = True
@@ -382,6 +465,16 @@ class TorrentHandler(HandshakeHandler):
         if finished is not None:
             self._finalize_metadata(finished)
         return True
+
+    def _metadata_hash_matches(self, raw):
+        # v1 magnets use SHA-1; v2 multihash magnets use truncated SHA-256.
+        digest = hashlib.sha1(raw).digest()
+        if digest == self.info_hash:
+            return True
+        v2_full = getattr(self, "info_hash_v2", None)
+        if v2_full and hashlib.sha256(raw).digest() == v2_full:
+            return True
+        return hashlib.sha256(raw).digest()[:20] == self.info_hash
 
     def metadata_piece_rejected(self, peer_key, piece):
         if isinstance(piece, bool) or not isinstance(piece, int):
@@ -399,6 +492,26 @@ class TorrentHandler(HandshakeHandler):
                 if owner == peer_key:
                     self._metadata_inflight.pop(piece, None)
 
+
+    def _piece_hashes_for(self, torrent_info):
+        # Return (pieces_hashes, total_pieces, padding_pieces, pieces_hashes_v2).
+        meta_version = torrent_info.get("meta_version", 1)
+        pieces = torrent_info.get("pieces") or b""
+        piece_length = torrent_info.get("piece_length") or 0
+        total_length = torrent_info.get("length") or 0
+        piece_space = torrent_info.get("piece_space_length") or total_length
+        v2_hashes = b""
+        if meta_version == 2 and piece_length > 0:
+            v2_hashes, v2_total, v2_padding = build_v2_piece_hashes(torrent_info)
+        else:
+            v2_total, v2_padding = 0, set()
+        if pieces:
+            total_pieces = len(pieces) // 20
+            return pieces, total_pieces, set(), v2_hashes
+        if v2_hashes:
+            return v2_hashes, v2_total, v2_padding, b""
+        total_pieces = (piece_space + piece_length - 1) // piece_length if piece_length else 0
+        return b"", total_pieces, set(), b""
     def _finalize_metadata(self, raw):
         try:
             self.apply_metadata(raw)
@@ -411,7 +524,7 @@ class TorrentHandler(HandshakeHandler):
 
     def apply_metadata(self, metadata_bytes, trackers=None):
         raw = bytes(metadata_bytes)
-        if hashlib.sha1(raw).digest() != self.info_hash:
+        if not self._metadata_hash_matches(raw):
             raise ValueError("metadata hash does not match the info hash")
         with self._metadata_apply_lock:
             if self._metadata_ready:
@@ -431,21 +544,37 @@ class TorrentHandler(HandshakeHandler):
                 {
                     "settings": self.settings,
                     "piece_window": self.settings.piece_window,
+                    "sequential": self._sequential,
                 },
             )
+            pieces_hashes, total_pieces, padding_pieces, pieces_hashes_v2 = self._piece_hashes_for(
+                torrent_info
+            )
+            piece_space = torrent_info.get("piece_space_length") or torrent_info["length"]
+            if "pieces_hashes_v2" in piece_kwargs:
+                pass
+            piece_kwargs["pieces_hashes_v2"] = pieces_hashes_v2
             pm = PieceManager(
-                len(torrent_info["pieces"]) // 20,
+                total_pieces,
                 torrent_info["piece_length"],
-                torrent_info["length"],
-                torrent_info["pieces"],
+                piece_space,
+                pieces_hashes,
                 **piece_kwargs,
             )
+            pm.set_sequential(self._sequential)
+            for idx in padding_pieces:
+                pm.mark_verified(idx)
             with self._metadata_lock:
                 self.torrent_info = torrent_info
+                self.allowed_info_hashes = []
+                for key in ("info_hash_v1", "info_hash_v2_truncated", "info_hash"):
+                    value = torrent_info.get(key)
+                    if value and value not in self.allowed_info_hashes:
+                        self.allowed_info_hashes.append(value)
                 self.name = torrent_info["name"]
                 self.piece_length = torrent_info["piece_length"]
                 self.total_length = torrent_info["length"]
-                self.total_pieces = len(torrent_info["pieces"]) // 20
+                self.total_pieces = total_pieces
                 self.storage = storage
                 self.download_directory = storage.directory
                 self.file_lock = storage.lock
@@ -611,9 +740,68 @@ class TorrentHandler(HandshakeHandler):
         return peers
 
     # -- peers -----------------------------------------------------------
+    def _connection_limit(self):
+        return max(1, int(self.settings.max_connections_per_torrent))
+
+    def connection_count(self):
+        """Reserved connection slots (outgoing, incoming, and pending)."""
+        with self._connection_lock:
+            return self._connection_count
+
+    def _reserve_connection(self):
+        """Reserve one per-torrent and global connection slot."""
+        limit = self._connection_limit()
+        with self._connection_lock:
+            if self._connection_count >= limit:
+                return False
+        manager = self.manager
+        if manager is not None:
+            reserve = getattr(manager, "try_acquire_connection", None)
+            if callable(reserve):
+                try:
+                    if not reserve():
+                        return False
+                except Exception:
+                    pass
+        with self._connection_lock:
+            if self._connection_count >= limit:
+                if manager is not None:
+                    release = getattr(manager, "release_connection", None)
+                    if callable(release):
+                        try:
+                            release()
+                        except Exception:
+                            pass
+                return False
+            self._connection_count += 1
+        return True
+
+    def _release_connection(self):
+        """Release a connection slot previously reserved."""
+        with self._connection_lock:
+            if self._connection_count <= 0:
+                return
+            self._connection_count -= 1
+        manager = self.manager
+        if manager is not None:
+            release = getattr(manager, "release_connection", None)
+            if callable(release):
+                try:
+                    release()
+                except Exception:
+                    pass
+
     def _register_peer(self, peer):
+        """Register a live peer, respecting ``max_peers_per_torrent``."""
+        limit = max(1, int(self.settings.max_peers_per_torrent))
         with self.peers_lock:
+            existing = self.peers.get(peer.key)
+            if existing is not None and existing is not peer:
+                return False
+            if existing is None and len(self.peers) >= limit:
+                return False
             self.peers[peer.key] = peer
+            return True
 
     def _unregister_peer(self, peer):
         with self.peers_lock:
@@ -645,10 +833,9 @@ class TorrentHandler(HandshakeHandler):
             return 0
 
     def start_peers(self, peers):
-        started = 0
+        """Open outgoing peer connections within both connection limits."""
+        pending = []
         now = monotonic()
-        limit = max(1, int(self.settings.max_connections_per_torrent))
-        total_limit = max(1, int(self.settings.max_total_connections))
         with self.peers_lock:
             for ip, port in peers:
                 key = (ip, port)
@@ -657,14 +844,26 @@ class TorrentHandler(HandshakeHandler):
                 until = self._failed_peers.get(key, 0)
                 if until > now:
                     continue
-                if len(self.peers) >= limit:
+                if not self._reserve_connection():
                     break
-                if self.manager is not None and self._manager_peer_total() >= total_limit:
-                    break
-                pc = self._create_peer(ip, port)
+                try:
+                    pc = self._create_peer(ip, port)
+                except Exception:
+                    self._release_connection()
+                    continue
+                pc._slot_reserved = True
                 self.peers[key] = pc
+                pending.append(pc)
+        started = 0
+        for pc in pending:
+            try:
                 pc.start()
                 started += 1
+            except Exception:
+                try:
+                    pc.close()
+                except Exception:
+                    pass
         if started:
             self.console.print(f"[cyan]Connecting to {started} peers[/]")
         return started
@@ -674,6 +873,7 @@ class TorrentHandler(HandshakeHandler):
             self.start_peers(peers)
 
     def _start_listener(self):
+        self._start_utp_listener()
         if self._listen_socket is not None:
             return
         lo, hi = config.TORRENT_PORT_RANGE
@@ -708,6 +908,95 @@ class TorrentHandler(HandshakeHandler):
             f"[cyan]Listening for incoming connections on TCP {self.listen_port}[/]"
         )
 
+    def _start_utp_listener(self):
+        if self._utp_listener is not None:
+            return
+        if getattr(self, "_external_utp_listener", False) and self.manager is not None:
+            return
+        if not getattr(self.settings, "enable_utp", getattr(config, "ENABLE_UTP", False)):
+            return
+        port = int(getattr(self.settings, "utp_port", 0) or 0)
+        if port <= 0:
+            port = self.listen_port or config.TORRENT_PORT_RANGE[0]
+        try:
+            listener = UTPListener(port=port).start()
+        except OSError as exc:
+            self.console.log(f"[yellow]uTP listener unavailable on UDP {port}: {exc}[/]")
+            return
+        self._utp_listener = listener
+        generation = self._generation
+        self._utp_accept_thread = threading.Thread(
+            target=self._accept_utp_loop, args=(generation,), daemon=True
+        )
+        self._utp_accept_thread.start()
+        self.console.log(
+            f"[cyan]Listening for incoming uTP connections on UDP {listener.port}[/]"
+        )
+
+    def accept_utp_socket(self, adapter, handshake_bytes, addr):
+        # Accept an incoming uTP connection whose BitTorrent handshake was already read.
+        if not self._reserve_connection():
+            try:
+                adapter.close()
+            except Exception:
+                pass
+            return False
+        try:
+            peer = self._create_peer(addr[0], addr[1], sock=adapter)
+        except Exception:
+            self._release_connection()
+            try:
+                adapter.close()
+            except Exception:
+                pass
+            return False
+        peer._slot_reserved = True
+        peer.prefetched_handshake = handshake_bytes
+        try:
+            peer.start()
+        except Exception:
+            try:
+                peer.close()
+            except Exception:
+                pass
+            return False
+        return True
+
+    def _accept_utp_loop(self, generation=None):
+        listener = self._utp_listener
+        while (
+            listener is not None
+            and not self.stop_event.is_set()
+            and (generation is None or generation == self._generation)
+        ):
+            adapter = listener.accept(timeout=0.5)
+            if adapter is None:
+                continue
+            peer_addr = adapter.getpeername()
+            if not self._reserve_connection():
+                try:
+                    adapter.close()
+                except Exception:
+                    pass
+                continue
+            try:
+                peer = self._create_peer(peer_addr[0], peer_addr[1], sock=adapter)
+            except Exception:
+                self._release_connection()
+                try:
+                    adapter.close()
+                except Exception:
+                    pass
+                continue
+            peer._slot_reserved = True
+            try:
+                peer.start()
+            except Exception:
+                try:
+                    peer.close()
+                except Exception:
+                    pass
+
     def _accept_loop(self, generation=None):
         while (
             not self.stop_event.is_set()
@@ -724,14 +1013,109 @@ class TorrentHandler(HandshakeHandler):
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
-            peer = self._create_peer(addr[0], addr[1], sock=conn)
-            peer.start()
+            if not self._reserve_connection():
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                peer = self._create_peer(addr[0], addr[1], sock=conn)
+            except Exception:
+                self._release_connection()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            peer._slot_reserved = True
+            try:
+                peer.start()
+            except Exception:
+                try:
+                    peer.close()
+                except Exception:
+                    pass
+
+    # -- choking ---------------------------------------------------------
+    def _upload_slot_count(self):
+        return max(1, int(getattr(self.settings, "upload_slots", 4) or 4))
+
+    def _optimistic_interval(self):
+        return max(
+            5.0,
+            float(getattr(self.settings, "optimistic_unchoke_interval", 30) or 30),
+        )
+
+    def _select_upload_peers(self, peers, now):
+        """Pick upload slots plus one rotated optimistic unchoke."""
+        slots = self._upload_slot_count()
+        interested = sorted(
+            (peer for peer in peers
+             if getattr(peer, "peer_interested", False)),
+            key=lambda peer: (
+                -int(getattr(peer, "bytes_received", 0) or 0),
+                peer.key,
+            ),
+        )
+        selected = interested[:slots]
+        selected_keys = {peer.key for peer in selected}
+        candidates = [
+            peer for peer in peers if peer.key not in selected_keys
+        ]
+        optimistic = None
+        with self._choke_lock:
+            if now >= self._next_optimistic_at:
+                self._next_optimistic_at = now + self._optimistic_interval()
+                if candidates:
+                    self._optimistic_index = (
+                        self._optimistic_index + 1
+                    ) % len(candidates)
+                    self._optimistic_key = candidates[self._optimistic_index].key
+                else:
+                    self._optimistic_key = None
+            if self._optimistic_key is not None:
+                optimistic = next(
+                    (peer for peer in candidates
+                     if peer.key == self._optimistic_key),
+                    None,
+                )
+        if optimistic is not None and len(selected) < slots + 1:
+            selected.append(optimistic)
+        return selected
+
+    def _update_choking(self, now=None):
+        """Apply a simple choke/unchoke policy to all live peers."""
+        now = monotonic() if now is None else now
+        with self.peers_lock:
+            peers = [
+                peer for peer in self.peers.values()
+                if getattr(peer, "alive", False)
+            ]
+        if not peers:
+            return 0
+        selected = {
+            peer.key for peer in self._select_upload_peers(peers, now)
+        }
+        unchoked = 0
+        for peer in peers:
+            setter = getattr(peer, "set_am_choking", None)
+            if not callable(setter):
+                continue
+            try:
+                setter(peer.key not in selected)
+            except Exception:
+                continue
+            if peer.key in selected:
+                unchoked += 1
+        return unchoked
 
     # -- lifecycle -------------------------------------------------------
     def start(self, peers=None):
         if self._started_at is not None and not self.stop_event.is_set():
             return self
         self._paused = False
+        self._completion_logged = False
         self._generation += 1
         generation = self._generation
         self.stop_event.clear()
@@ -892,16 +1276,21 @@ class TorrentHandler(HandshakeHandler):
                             peer.send_keepalive()
                         except Exception:
                             pass
+            try:
+                self._update_choking(now)
+            except Exception:
+                pass
+            if self.pm.is_complete():
+                if not self._completion_logged:
+                    self._completion_logged = True
+                    self.save_progress()
+                    self.console.log("[green]Download complete.[/]")
             if now - last_status > 10:
                 last_status = now
                 if getattr(self.console, "_is_dashboard", False):
                     self.console.refresh()
                 else:
                     self.print_download_status()
-            if self.pm.is_complete():
-                self.save_progress()
-                self.console.log("[green]Download complete.[/]")
-                return
             if len(self._failed_peers) > 2000:
                 with self.peers_lock:
                     self._failed_peers = {
@@ -931,6 +1320,12 @@ class TorrentHandler(HandshakeHandler):
             except OSError:
                 pass
             self._listen_socket = None
+        if self._utp_listener is not None:
+            try:
+                self._utp_listener.stop()
+            except Exception:
+                pass
+            self._utp_listener = None
         if self.dht is not None:
             try:
                 self.dht.stop()
@@ -945,7 +1340,7 @@ class TorrentHandler(HandshakeHandler):
         if self.http_server is not None:
             self.http_server.stop()
         current = threading.current_thread()
-        for name in ("_download_thread", "_scheduler_thread", "_accept_thread"):
+        for name in ("_download_thread", "_scheduler_thread", "_accept_thread", "_utp_accept_thread"):
             thread = getattr(self, name)
             if (
                 thread is not None
@@ -1069,6 +1464,12 @@ class TorrentHandler(HandshakeHandler):
             "downloads": [entry],
             "settings": self.settings.to_dict(),
             "selected_id": self.id,
+            "sequential": self.sequential,
+            "mode": self.mode_name,
+            "modes": {self.id: self.mode_name},
+            "ratio": self.ratio,
+            "session_path": getattr(self.settings, "session_path", ""),
+            "connections": self.connection_count(),
         }
 
     def status_table(self):
@@ -1117,11 +1518,19 @@ def _build_parser():
         description="Run one or more torrents with the PyTorrent engine.",
     )
     parser.add_argument(
-        "torrents", nargs="+",
-        help="one or more .torrent files or magnet URIs",
+        "torrents", nargs="*",
+        help="zero or more .torrent files or magnet URIs (can be empty with --load-session)",
     )
     parser.add_argument("--settings", dest="settings_path", metavar="PATH",
                         help="settings JSON file to load")
+    parser.add_argument("--session", dest="session_path", metavar="PATH",
+                        help="session JSON file used by --load-session/--save-session")
+    parser.add_argument("--load-session", action="store_true",
+                        help="load torrents and their state from the session file")
+    parser.add_argument("--save-session", action="store_true",
+                        help="save the session file when exiting")
+    parser.add_argument("--sequential", action="store_true",
+                        help="download pieces in sequential order")
     parser.add_argument("--download-rate", dest="download_rate", type=float,
                         metavar="KBPS", help="download limit in KiB/s (0 = unlimited)")
     parser.add_argument("--upload-rate", dest="upload_rate", type=float,
@@ -1146,9 +1555,10 @@ def _build_parser():
 
 
 def _load_settings(args):
-    if args.settings_path:
-        settings = Settings.load(args.settings_path)
-        settings.config_path = args.settings_path
+    settings_path = getattr(args, "settings_path", None)
+    if settings_path:
+        settings = Settings.load(settings_path)
+        settings.config_path = settings_path
         return settings
     settings = Settings()
     if os.path.exists(settings.config_path):
@@ -1158,20 +1568,25 @@ def _load_settings(args):
 
 def _apply_cli_settings(settings, args):
     overrides = {}
-    if args.download_rate is not None:
+    if getattr(args, "download_rate", None) is not None:
         overrides["download_rate_limit_kbps"] = args.download_rate
-    if args.upload_rate is not None:
+    if getattr(args, "upload_rate", None) is not None:
         overrides["upload_rate_limit_kbps"] = args.upload_rate
-    if args.max_connections is not None:
+    if getattr(args, "max_connections", None) is not None:
         overrides["max_connections_per_torrent"] = args.max_connections
-    if args.starved_interval is not None:
+    if getattr(args, "starved_interval", None) is not None:
         overrides["tracker_reannounce_interval"] = args.starved_interval
-    if args.numwant is not None:
+    if getattr(args, "numwant", None) is not None:
         overrides["numwant_normal"] = args.numwant
-    if args.starved_numwant is not None:
+    if getattr(args, "starved_numwant", None) is not None:
         overrides["numwant_starved"] = args.starved_numwant
-    if args.port is not None:
+    if getattr(args, "port", None) is not None:
         overrides["server_port"] = args.port
+    if getattr(args, "sequential", False):
+        overrides["sequential"] = True
+    session_path = getattr(args, "session_path", None)
+    if session_path:
+        overrides["session_path"] = session_path
     return settings.apply_overrides(overrides)
 
 
@@ -1309,6 +1724,32 @@ def _make_command_handler(manager, value_prompt=None):
             return manager.select_next() is not None
         if command == "select_prev":
             return manager.select_prev() is not None
+        if command == "add":
+            source = payload
+            if isinstance(payload, dict):
+                source = payload.get(
+                    "source", payload.get("value", payload.get("torrent"))
+                )
+            if not isinstance(source, str) or not source.strip():
+                return False
+            try:
+                return bool(manager.add(source.strip()))
+            except Exception:
+                return False
+        if command == "toggle_sequential":
+            torrent_id = payload if isinstance(payload, str) else None
+            return manager.toggle_sequential(torrent_id)
+        if command in ("save_session", "load_session", "save_settings"):
+            try:
+                if command == "save_session":
+                    manager.save_session()
+                    return True
+                if command == "save_settings":
+                    manager.save_settings()
+                    return True
+                return bool(manager.load_session())
+            except (OSError, ValueError):
+                return False
         if command in ("pause", "resume", "remove"):
             torrent_id = payload if isinstance(payload, str) else None
             if torrent_id is None:
@@ -1354,7 +1795,8 @@ def main(argv=None):
         print(
             "Usage: python torrenthandler.py <file.torrent|magnet:?xt=...> "
             "[more sources ...] [--settings PATH] [--download-rate KBPS] "
-            "[--upload-rate KBPS] [--download] [--port N] [--file N]"
+            "[--upload-rate KBPS] [--download] [--port N] [--file N] "
+            "[--session FILE] [--load-session] [--save-session] [--sequential]"
         )
         return 1
 
@@ -1363,6 +1805,11 @@ def main(argv=None):
         args = parser.parse_intermixed_args(argv)
     else:
         args = parser.parse_args(argv)
+    if not args.torrents and not args.load_session:
+        print(
+            "Provide at least one torrent or magnet URI, or use --load-session."
+        )
+        return 1
 
     settings = _apply_cli_settings(_load_settings(args), args)
     if args.save_settings:
@@ -1377,12 +1824,21 @@ def main(argv=None):
 
     ui = Dashboard()
     manager = TorrentManager(settings=settings, console=ui)
+    if args.load_session:
+        try:
+            loaded = manager.load_session()
+            ui.log(f"[green]Loaded {len(loaded)} torrents from session[/]")
+        except (OSError, ValueError) as exc:
+            ui.log(f"[yellow]Could not load session: {exc}[/]")
     for torrent in args.torrents:
         manager.add(
             torrent,
             file_index=args.file,
             download_only=bool(args.download),
         )
+    if not manager.handlers:
+        ui.log("[yellow]No torrents to run.[/]")
+        return 1
     ui.set_status_provider(manager.status_snapshot)
     interactive = sys.stdin.isatty()
     value_prompt = _read_value_from_stdin if interactive else None
@@ -1424,6 +1880,12 @@ def main(argv=None):
         if server is not None:
             server.stop()
         manager.stop()
+        if args.save_session:
+            try:
+                saved = manager.save_session()
+                ui.log(f"[green]Session saved to {saved}[/]")
+            except OSError as exc:
+                ui.log(f"[red]Could not save session: {exc}[/]")
         ui.stop()
     return 0
 

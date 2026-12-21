@@ -139,10 +139,23 @@ class HandshakeHandler:
     def sha1_bytes(value):
         return hashlib.sha1(value).digest()
 
+    def _allowed_info_hashes(self, info_hash):
+        allowed = []
+        for candidate in [info_hash] + list(
+            getattr(self, "allowed_info_hashes", None) or []
+        ):
+            if candidate and candidate not in allowed:
+                allowed.append(candidate)
+        return allowed or [info_hash]
+
     # -- plain handshake -------------------------------------------------
     def _plain_message(self, info_hash):
         reserved_bytes = bytearray(8)
         reserved_bytes[5] = 0x10  # BEP-10 extension protocol
+        # BEP-52: advertise v2 support in the 4th most significant bit of the
+        # last reserved byte (bit 0x10 in that byte).
+        if getattr(self, "info_hash_v2", None):
+            reserved_bytes[7] |= 0x10
         return (
             bytes([19])
             + self.PROTOCOL_NAME
@@ -157,13 +170,16 @@ class HandshakeHandler:
             message = self._plain_message(info_hash)
             sock.sendall(message)
             peer_handshake = self.recv_exactly(sock, len(message))
-            if not peer_handshake or peer_handshake[28:48] != info_hash:
+            peer_hash = peer_handshake[28:48] if peer_handshake else None
+            if peer_hash not in self._allowed_info_hashes(info_hash):
                 self._inc_stat("plain_fail")
                 if not quiet:
                     self.console.log("[red]Plain handshake failed or info hash mismatch[/]")
                 return False
+            self.peer_v2_upgrade = peer_hash != info_hash
 
             self.peer_ext = bool(peer_handshake[25] & 0x10)
+            self.peer_v2 = bool(peer_handshake[27] & 0x10)
             self._inc_stat("plain_ok")
             if not quiet:
                 self.console.log("[green]Plain handshake successful[/]")
@@ -185,11 +201,15 @@ class HandshakeHandler:
             peer_handshake = self.recv_exactly(sock, self.BT_HANDSHAKE_LEN)
             if not peer_handshake or peer_handshake[0] != 19:
                 return None
-            if peer_handshake[28:48] != info_hash:
+            peer_hash = peer_handshake[28:48]
+            if peer_hash not in self._allowed_info_hashes(info_hash):
                 self.console.log("[red]Incoming handshake info hash mismatch[/]")
                 return None
-            sock.sendall(self._plain_message(info_hash))
+            # Reply with the same identifier so hybrid peers can upgrade both ways.
+            sock.sendall(self._plain_message(peer_hash))
             self.peer_ext = bool(peer_handshake[25] & 0x10)
+            self.peer_v2 = bool(peer_handshake[27] & 0x10)
+            self.peer_v2_upgrade = peer_hash != info_hash
             self.console.log("[green]Incoming handshake successful[/]")
             return self.peer_ext
         except Exception as e:

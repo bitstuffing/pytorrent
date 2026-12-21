@@ -24,14 +24,20 @@ class PieceManager:
     The picker is seek-aware: ``cursor_piece`` moves when the HTTP layer
     receives a ``Range`` request, so pieces around the requested byte offset
     are downloaded before the rest of the torrent.
+
+    When ``sequential`` is enabled the picker stays strictly linear: it walks
+    from the cursor to the end of the torrent and then continues from the
+    start, without the wrapped streaming window used in the default mode.
     """
 
     def __init__(self, total_pieces, piece_length, total_length, pieces_hashes,
-                 settings=None, piece_window=None):
+                 settings=None, piece_window=None, sequential=None,
+                 hash_length=20, pieces_hashes_v2=None):
         self.total_pieces = total_pieces
         self.piece_length = piece_length
         self.total_length = total_length
         self.pieces_hashes = pieces_hashes
+        self.pieces_hashes_v2 = pieces_hashes_v2 or b""
         self.settings = settings
         self.request_batch = max(1, int(
             self._setting("request_batch", config.REQUEST_BATCH)
@@ -42,6 +48,18 @@ class PieceManager:
             self.piece_window = max(1, int(
                 self._setting("piece_window", config.PIECE_WINDOW)
             ))
+        if sequential is None:
+            sequential = self._setting("sequential", False)
+        self.sequential = bool(sequential)
+
+        # v1 uses SHA-1 (20 bytes); v2 uses SHA-256 piece-layer hashes (32).
+        self.hash_length = int(hash_length) if hash_length else 20
+        if self.hash_length not in (20, 32):
+            self.hash_length = 20
+        if total_pieces > 0 and pieces_hashes:
+            inferred = len(pieces_hashes) // total_pieces
+            if inferred in (20, 32):
+                self.hash_length = inferred
 
         self.lock = threading.Condition(threading.Lock())
         self.verified = set()
@@ -66,6 +84,28 @@ class PieceManager:
         return default
 
     # -- state queries ---------------------------------------------------
+    @property
+    def mode_name(self):
+        """Human-readable name of the current piece selection mode."""
+        return "Sequential" if self.sequential else "Streaming"
+
+    def set_sequential(self, enabled=True):
+        """Enable or disable sequential (linear) piece selection."""
+        enabled = bool(enabled)
+        with self.lock:
+            if enabled != self.sequential:
+                self.sequential = enabled
+                self._window = None
+                self.lock.notify_all()
+            return self.sequential
+
+    def toggle_sequential(self):
+        with self.lock:
+            self.sequential = not self.sequential
+            self._window = None
+            self.lock.notify_all()
+            return self.sequential
+
     def is_complete(self):
         with self.lock:
             return len(self.verified) == self.total_pieces
@@ -140,8 +180,15 @@ class PieceManager:
         return (self.piece_size(index) + BLOCK_SIZE - 1) // BLOCK_SIZE
 
     def piece_hash(self, index):
-        start = index * 20
-        return self.pieces_hashes[start:start + 20]
+        size = getattr(self, "hash_length", 20) or 20
+        start = index * size
+        return self.pieces_hashes[start:start + size]
+
+    def piece_hash_v2(self, index):
+        if not self.pieces_hashes_v2:
+            return b""
+        start = index * 32
+        return self.pieces_hashes_v2[start:start + 32]
 
     def add_block(self, index, begin, block):
         """Store a block and return the complete piece once all blocks exist."""
@@ -210,6 +257,13 @@ class PieceManager:
                         self.requested[key] = t
 
             cursor = self.cursor_piece
+            if self.sequential:
+                # Linear selection: walk forward from the cursor, then cover
+                # the pieces before it.  No wrapped window ordering.
+                scan(range(cursor, self.total_pieces))
+                if len(requests_out) < limit:
+                    scan(range(0, cursor))
+                return requests_out
             # Pass 1: hot window ahead of the cursor (streaming priority).
             scan(range(cursor, min(self.total_pieces, cursor + HOT_WINDOW)))
             # Pass 2: prefetch window ahead.

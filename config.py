@@ -32,6 +32,10 @@ NUMWANT_STARVED = 100
 # Handshake preferences.  Most peers do not implement MSE, so encrypted
 # failures fall back to the plain handshake and stay quiet by default.
 ENABLE_PLAIN = True
+
+# uTP (BEP-29) transport. Experimental; TCP remains the default path.
+ENABLE_UTP = False
+UTP_PORT = 0  # 0 = same as TCP listen port when enabled
 ENABLE_ENCRYPTED = True
 LOG_MSE_ERRORS = False
 
@@ -62,6 +66,16 @@ LSD_PORT = 6771
 
 # Optional public tracker list used in addition to the torrent's announce URLs.
 TRACKERS_URL = "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt"
+
+# Session persistence defaults.  A session JSON stores open torrents (path or
+# magnet), paused state, sequential mode, and selected file index.
+SESSION_PATH = "pytorrent-session.json"
+SEQUENTIAL = False
+
+# Upload choking policy: interested peers per upload slot plus one rotated
+# optimistic unchoke every interval.
+UPLOAD_SLOTS = 4
+OPTIMISTIC_UNCHOKE_INTERVAL = 30
 
 # HTTP Range streaming server.
 STREAM_CHUNK_SIZE = 512 * 1024

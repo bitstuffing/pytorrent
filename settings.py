@@ -14,7 +14,9 @@ BOOL_FIELDS = frozenset({
     "enable_pex",
     "enable_encrypted",
     "enable_plain",
+    "enable_utp",
     "log_mse_errors",
+    "sequential",
 })
 
 FLOAT_FIELDS = frozenset({
@@ -24,6 +26,7 @@ FLOAT_FIELDS = frozenset({
 STR_FIELDS = frozenset({
     "download_path",
     "config_path",
+    "session_path",
 })
 
 CLI_ALIASES = {
@@ -34,6 +37,7 @@ CLI_ALIASES = {
     "numwant": "numwant_normal",
     "starved_numwant": "numwant_starved",
     "port": "server_port",
+    "session": "session_path",
 }
 
 
@@ -155,6 +159,12 @@ class Settings:
     config_path: str = "pytorrent-settings.json"
     ratio_limit: float = 0.0
     seed_time_limit: int = 0
+    session_path: str = "pytorrent-session.json"
+    enable_utp: bool = False
+    utp_port: int = 0
+    sequential: bool = False
+    upload_slots: int = 4
+    optimistic_unchoke_interval: int = 30
 
     def to_dict(self):
         return {field.name: getattr(self, field.name) for field in fields(self)}
@@ -265,6 +275,8 @@ class Settings:
             "connection_timeout",
             "stream_chunk_size",
             "stream_read_timeout",
+            "upload_slots",
+            "optimistic_unchoke_interval",
         )
         for name in int_positives:
             setattr(self, name, max(1, int(getattr(self, name))))
@@ -289,6 +301,8 @@ class Settings:
             self.download_path = "./downloads/"
         if not self.config_path:
             self.config_path = "pytorrent-settings.json"
+        if not self.session_path:
+            self.session_path = "pytorrent-session.json"
         return self
 
     def validate(self):

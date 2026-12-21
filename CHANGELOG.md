@@ -1,5 +1,37 @@
 # Changelog
 
+## [3.0.0] - Unreleased
+
+Engine and terminal UX release: session persistence, runtime torrent management, enforced connection limits, sequential piece selection, basic upload choking, and expanded dashboard commands.
+
+### Added
+- **BEP-52 v2 / hybrid metadata support**: `storage.parse_torrent()` now reads v2 and hybrid info dictionaries, computes SHA-256 v2 info hashes and truncated identifiers, parses file trees and piece layers, validates piece layers, and exposes v1/v2/hybrid identity fields. `build_v2_piece_hashes()` maps piece layers into the engine's linear piece space and returns alignment-gap pieces for auto-verification. `PieceManager` handles 20- or 32-byte piece hashes and `PeerConnection` verifies v2 pieces with SHA-256 and handles `hash request` / `hashes` / `hash reject` messages. Magnet parsing accepts `urn:btmh:` v2 multihash links, and the handshake advertises v2 support.
+- **BEP-29 uTP transport (`utp.py`)**: real uTP packet codec (header/extensions/selective ACK), connection state machine (SYN/STATE/DATA/FIN/RESET), retransmit/timeout/backoff, RTT estimation, LEDBAT-style delay/window control, socket-like adapter, UDP listener with connection demux, and opt-in outgoing/incoming uTP integration via `enable_utp` / `utp_port` (shared manager listener).
+- **Session persistence (`session.py`)**: JSON session files (schema `1`) storing torrent sources (`.torrent` paths or magnet URIs), selected file index, paused state, sequential flag, download-only flag, and a `settings_path` reference. Includes tolerant normalization plus `load_session()` and atomic `save_session()` helpers.
+- **CLI session and sequential flags**: `--session PATH`, `--load-session`, `--save-session`, and `--sequential`. `--session` defaults to `pytorrent-session.json` (also `Settings.session_path`).
+- **Runtime management**: `TorrentManager` supports adding torrent/magnet sources at runtime (`add(..., sequential=None)`), pausing/resuming/removing torrents, `set_sequential(id=None, enabled=True)`, `toggle_sequential(id=None)`, and `save_session(path=None)`/`load_session(path=None)`.
+- **Sequential mode**: `PieceManager` accepts `sequential` / `set_sequential()` / `toggle_sequential()` and walks linearly from the cursor to the end, then from the start, instead of using the default streaming window ordering. `TorrentHandler` exposes `sequential`, `set_sequential()`, `toggle_sequential()`, and `mode_name`.
+- **Enforced connection limits**: `max_total_connections` and `max_connections_per_torrent` reserve and limit active peer sessions (outgoing and incoming), and `max_peers_per_torrent` caps stored peers.
+- **Basic upload choking**: upload slots (`upload_slots`, default `4`) are assigned to interested peers and one optimistic unchoke slot is rotated every `optimistic_unchoke_interval` seconds (default `30`); choked peers are not sent piece data.
+- **Dashboard keys**: `h` toggles a full help overlay; `a` prompts to add a torrent path or magnet URI; `o` toggles sequential mode for the selected torrent; `w` saves the session and settings; `space` pauses/resumes the selected download. Existing navigation, details/settings, pause/resume/remove, and limit-setting keys are kept.
+- **Dashboard details/settings**: the details panel shows piece-order mode/sequential state from the top-level snapshot fields (`mode`/`modes`/`sequential`) and share ratio (`ratio`), falling back to per-download `mode`/`sequential`/`ratio` fields when the top-level fields are absent; the settings panel summarises download/upload limits, ratio/seed limits, and connection limits in addition to the raw settings fields. Snapshots without the new fields still render unchanged.
+- **Settings keys**: `session_path`, `sequential`, `upload_slots`, and `optimistic_unchoke_interval`.
+- **Unit tests (`tests/test_units.py`)**: deterministic tests for the new dashboard helpers, key command mapping/emission, help overlay, sequential/ratio rendering, limit summaries, add-source prompt fallback, and non-TTY rendering safety.
+
+### Changed
+- **Status snapshot**: top-level fields `sequential`, `mode`, `modes`, `ratio`, `session_path`, and `connections` expose the selected torrent's piece-order mode, aggregate share ratio, session path, and connection count. Download entries add optional `sequential`, `mode`, and `ratio` fields while keeping the schema `1` keys; the global key set is unchanged.
+- **`README.md`** updated with sessions, sequential mode, runtime management, dashboard keys, new CLI flags/settings, and current limitations.
+
+### Known limitations
+- UDP tracker support is best-effort (compact IPv4 peers; no scrape/auth extensions).
+- DHT/LSD/PEX are best-effort and cannot recover a dead or firewalled swarm.
+- Magnet metadata fetch requires a reachable peer supporting BEP-9 `ut_metadata`; magnet links without `tr` trackers depend on DHT.
+- MSE/PE is best-effort; incoming connections are plain only.
+- uTP (BEP-29) is implemented as standalone primitives in `utp.py`; live peer sessions still use TCP only.
+- BitTorrent v2/hybrid metadata parsing and SHA-256 piece verification are supported; full v2 hash-request/hashes message exchange and complete piece-layer validation are not implemented.
+- Upload choking is a basic slot/optimistic-unchoke policy rather than a full tit-for-tat reputation algorithm.
+- Learning/integration project; not production-hardened.
+
 ## [2.0.0] - Unreleased
 
 Multi-torrent release: live settings, global and per-torrent rate limits, configurable swarm behaviour, and an eMule-like terminal UI.

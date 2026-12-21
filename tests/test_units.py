@@ -22,7 +22,14 @@ from manager import TorrentManager  # noqa: E402
 from ratelimiter import CompositeRateLimiter, RateLimiter  # noqa: E402
 from rich.console import Console  # noqa: E402
 from settings import Settings  # noqa: E402
-from storage import TorrentStorage, parse_torrent  # noqa: E402
+from storage import (  # noqa: E402
+    TorrentStorage,
+    build_v2_piece_hashes,
+    parse_torrent,
+    validate_hybrid_layout,
+    validate_piece_layers,
+    v2_piece_hash,
+)
 from streaming import parse_range  # noqa: E402
 from torrenthandler import (  # noqa: E402
     BLOCK_SIZE,
@@ -34,13 +41,22 @@ from torrenthandler import (  # noqa: E402
     _make_command_handler,
 )
 from trackerclient import parse_peers  # noqa: E402
+from utp import UTPPacket, decode_selective_ack, encode_selective_ack  # noqa: E402
 from ui import (  # noqa: E402
+    KEY_COMMANDS,
+    KEY_HELP,
     Dashboard,
+    _as_bool,
     _display_pieces,
     _display_size,
     _is_fetching_metadata,
+    _settings_limit_line,
+    _snapshot_mode,
+    _snapshot_ratio,
+    _snapshot_sequential,
     _state_style,
     format_bytes,
+    format_ratio,
 )
 
 try:  # magnet.py is provided by the engine worker; skip when absent.
@@ -359,15 +375,23 @@ class TorrentHandlerContractTest(unittest.TestCase):
                 self.assertEqual(snapshot["settings"], settings.to_dict())
                 self.assertEqual(snapshot["selected_id"], handler.id)
                 entry = snapshot["downloads"][0]
+                legacy_entry_keys = {
+                    "id", "name", "state", "progress", "downloaded",
+                    "size", "download_rate", "upload_rate", "peers",
+                    "eta_seconds", "pieces", "mse", "plain", "error",
+                    "selected",
+                }
+                v3_entry_keys = legacy_entry_keys | {
+                    "sequential", "mode", "ratio",
+                }
                 self.assertEqual(
                     set(entry),
-                    {
-                        "id", "name", "state", "progress", "downloaded",
-                        "size", "download_rate", "upload_rate", "peers",
-                        "eta_seconds", "pieces", "mse", "plain", "error",
-                        "selected",
-                    },
+                    v3_entry_keys if "sequential" in entry else legacy_entry_keys,
                 )
+                if "sequential" in entry:
+                    self.assertEqual(entry["sequential"], handler.sequential)
+                    self.assertEqual(entry["mode"], handler.mode_name)
+                    self.assertEqual(entry["ratio"], handler.ratio)
                 self.assertEqual(entry["id"], handler.id)
                 self.assertEqual(entry["state"], "Seeding")
                 self.assertEqual(entry["progress"], 1.0)
@@ -977,5 +1001,623 @@ class DashboardMetadataStateTest(unittest.TestCase):
         self.assertNotIn("Fetching metadata", output)
 
 
+class DashboardV3Test(unittest.TestCase):
+    @staticmethod
+    def _snapshot(**overrides):
+        entry = {
+            "id": "torrent-1",
+            "name": "payload.bin",
+            "state": "Downloading",
+            "progress": 0.5,
+            "downloaded": 2048,
+            "uploaded": 1024,
+            "size": 4096,
+            "download_rate": 1024,
+            "upload_rate": 512,
+            "peers": 2,
+            "eta_seconds": 2.0,
+            "pieces": "1/2",
+            "mse": "1/0",
+            "plain": "0/0",
+            "error": None,
+            "selected": True,
+        }
+        entry.update(overrides)
+        return {
+            "schema": 1,
+            "global": {
+                "download_rate": 1024,
+                "upload_rate": 512,
+                "downloaded": 2048,
+                "uploaded": 1024,
+                "active": 1,
+                "total": 1,
+                "elapsed_seconds": 30.0,
+            },
+            "downloads": [entry],
+            "settings": {
+                "download_rate_limit_kbps": 128,
+                "upload_rate_limit_kbps": 64,
+                "max_total_connections": 120,
+                "max_connections_per_torrent": 30,
+                "ratio_limit": 1.5,
+                "seed_time_limit": 3600,
+                "upload_slots": 4,
+                "optimistic_unchoke_interval": 30,
+            },
+            "selected_id": entry["id"],
+            "sequential": True,
+            "mode": "Sequential",
+            "modes": {entry["id"]: "Sequential"},
+            "ratio": 0.5,
+            "connections": 1,
+            "session_path": "session.json",
+        }
+
+    @staticmethod
+    def _render(snapshot, show_details=True, show_settings=True, width=240):
+        dashboard = Dashboard()
+        dashboard._show_details = show_details
+        dashboard._show_settings = show_settings
+        dashboard.set_status_provider(lambda: snapshot)
+        stream = io.StringIO()
+        console = Console(
+            file=stream, width=width, color_system=None, force_terminal=False
+        )
+        console.print(dashboard.render())
+        return dashboard, stream.getvalue()
+
+    def test_ratio_mode_and_limit_helpers(self):
+        self.assertEqual(format_ratio(0), "0.00")
+        self.assertEqual(format_ratio("1.234"), "1.23")
+        self.assertEqual(format_ratio(None), "--")
+        self.assertEqual(format_ratio(-1), "--")
+        self.assertEqual(format_ratio("n/a"), "--")
+        self.assertEqual(format_ratio(float("inf")), "--")
+        self.assertEqual(format_ratio(float("nan")), "--")
+
+        self.assertTrue(_as_bool(True))
+        self.assertTrue(_as_bool("yes"))
+        self.assertTrue(_as_bool("on"))
+        self.assertFalse(_as_bool("0"))
+        self.assertFalse(_as_bool("normal"))
+        self.assertEqual(_as_bool("maybe", default=True), True)
+
+        self.assertIsNone(_snapshot_mode({}, "x"))
+        self.assertEqual(
+            _snapshot_mode({"modes": {"x": "Sequential"}}, "x"), "Sequential"
+        )
+        self.assertEqual(
+            _snapshot_mode({"selected_id": "x", "mode": "Linear"}, "x"), "Linear"
+        )
+        self.assertIsNone(
+            _snapshot_mode({"selected_id": "y", "mode": "Linear"}, "x")
+        )
+        self.assertIsNone(_snapshot_sequential({}, "x"))
+        self.assertTrue(
+            _snapshot_sequential({"sequential": True, "selected_id": "x"}, "x")
+        )
+        self.assertFalse(
+            _snapshot_sequential({"sequential": False, "selected_id": "x"}, "x")
+        )
+        self.assertTrue(_snapshot_sequential({}, "x", mode="Sequential"))
+        self.assertFalse(_snapshot_sequential({}, "x", mode="Streaming"))
+        self.assertEqual(_snapshot_ratio({"ratio": 1.5}), "1.50")
+        self.assertEqual(_snapshot_ratio({"ratio": 0}), "0.00")
+        self.assertIsNone(_snapshot_ratio({}))
+        self.assertIsNone(_snapshot_ratio(None))
+
+        limits = _settings_limit_line({
+            "download_rate_limit_kbps": 0,
+            "upload_rate_limit_kbps": 64,
+            "ratio_limit": 0,
+            "seed_time_limit": 3600,
+            "max_total_connections": 120,
+            "max_connections_per_torrent": 30,
+            "upload_slots": 4,
+            "optimistic_unchoke_interval": 30,
+        })
+        self.assertIn("Down unlimited", limits)
+        self.assertIn("Up 64 KiB/s", limits)
+        self.assertIn("Ratio limit unlimited", limits)
+        self.assertIn("Seed time limit 01:00:00", limits)
+        self.assertIn("Max conn 120", limits)
+        self.assertIn("Per torrent 30", limits)
+        self.assertIn("Upload slots 4", limits)
+        self.assertIn("Optimistic 30s", limits)
+        self.assertEqual(_settings_limit_line({}), "")
+        self.assertEqual(_settings_limit_line(None), "")
+
+    def test_key_map_and_help_overlay(self):
+        for key in ("h", "a", "o", "w", " "):
+            self.assertIn(key, KEY_COMMANDS)
+        self.assertEqual(KEY_COMMANDS["h"], "toggle_help")
+        self.assertEqual(KEY_COMMANDS["a"], "add_source")
+        self.assertEqual(KEY_COMMANDS["o"], "toggle_sequential")
+        self.assertEqual(KEY_COMMANDS["w"], "save_session")
+        self.assertEqual(KEY_COMMANDS[" "], "toggle_pause")
+        for token in ("h help", "a add source", "o sequential", "w save", "space pause"):
+            self.assertIn(token, KEY_HELP)
+
+        dashboard = Dashboard()
+        dashboard.set_status_provider(self._snapshot)
+        self.assertFalse(dashboard.handle_key("?"))
+        self.assertTrue(dashboard.handle_key("h"))
+        self.assertTrue(dashboard._show_help)
+        stream = io.StringIO()
+        console = Console(
+            file=stream, width=240, color_system=None, force_terminal=False
+        )
+        console.print(dashboard.render())
+        output = stream.getvalue()
+        self.assertIn("Help (press h to close)", output)
+        self.assertIn("Toggle sequential piece order", output)
+        self.assertIn("Save the session and current settings", output)
+        self.assertTrue(dashboard.handle_key("h"))
+        self.assertFalse(dashboard._show_help)
+
+    def test_handle_key_emits_v3_commands(self):
+        dashboard = Dashboard()
+        calls = []
+        dashboard.set_status_provider(self._snapshot)
+        dashboard.set_command_handler(lambda command, payload=None: calls.append((command, payload)))
+        dashboard.render()
+
+        self.assertTrue(dashboard.handle_key("a"))
+        self.assertTrue(dashboard.handle_key("w"))
+        self.assertTrue(dashboard.handle_key("o"))
+        self.assertTrue(dashboard.handle_key(" "))
+        self.assertEqual(
+            calls,
+            [
+                ("add_source", None),
+                ("save_session", None),
+                ("save_settings", None),
+                ("toggle_sequential", "torrent-1"),
+                ("pause", "torrent-1"),
+            ],
+        )
+
+        calls.clear()
+        dashboard.set_status_provider(lambda: self._snapshot(state="Paused"))
+        dashboard.render()
+        self.assertTrue(dashboard.handle_key(" "))
+        self.assertEqual(calls, [("resume", "torrent-1")])
+
+    def test_dashboard_renders_sequential_ratio_and_limits(self):
+        _, output = self._render(self._snapshot())
+        self.assertIn("Mode", output)
+        self.assertIn("Sequential", output)
+        self.assertIn("Ratio", output)
+        self.assertIn("0.50", output)
+        self.assertIn("Settings", output)
+        self.assertIn("Down 128 KiB/s", output)
+        self.assertIn("Up 64 KiB/s", output)
+        self.assertIn("Ratio limit 1.50", output)
+        self.assertIn("Seed time limit 01:00:00", output)
+        self.assertIn("Max conn 120", output)
+        self.assertIn("Per torrent 30", output)
+        self.assertIn("Upload slots 4", output)
+        self.assertIn("Optimistic 30s", output)
+
+    def test_details_uses_top_level_snapshot_fields(self):
+        snapshot = self._snapshot()
+        snapshot.update({
+            "sequential": False,
+            "mode": "Streaming",
+            "modes": {"torrent-1": "Streaming"},
+            "ratio": 1.25,
+            "connections": 3,
+            "session_path": "saved-session.json",
+        })
+        _, output = self._render(snapshot)
+        self.assertIn("Mode", output)
+        self.assertIn("Streaming", output)
+        self.assertIn("off", output)
+        self.assertIn("Ratio", output)
+        self.assertIn("1.25", output)
+        self.assertIn("Conn 3", output)
+
+    def test_details_falls_back_to_entry_fields(self):
+        snapshot = self._snapshot()
+        for key in (
+            "sequential", "mode", "modes", "ratio", "connections",
+            "session_path",
+        ):
+            snapshot.pop(key, None)
+        entry = snapshot["downloads"][0]
+        entry.update({
+            "sequential": True,
+            "mode": "Sequential",
+            "ratio": 0.75,
+        })
+        _, output = self._render(snapshot)
+        self.assertIn("Mode", output)
+        self.assertIn("Sequential", output)
+        self.assertIn("on", output)
+        self.assertIn("Ratio", output)
+        self.assertIn("0.75", output)
+
+    def test_dashboard_tolerates_snapshot_without_v3_fields(self):
+        snapshot = self._snapshot()
+        for key in (
+            "sequential", "mode", "modes", "ratio", "connections",
+            "session_path",
+        ):
+            snapshot.pop(key, None)
+        _, output = self._render(snapshot, show_settings=False)
+        self.assertIn("payload.bin", output)
+        self.assertNotIn("Sequential", output)
+        self.assertNotIn("Ratio", output)
+
+    def test_modes_mapping_overrides_selected_mode(self):
+        snapshot = self._snapshot()
+        snapshot.update({
+            "sequential": True,
+            "mode": "Sequential",
+            "modes": {"torrent-1": "Streaming"},
+            "ratio": 1.25,
+            "connections": 3,
+            "session_path": "session.json",
+        })
+        _, output = self._render(snapshot)
+        self.assertIn("Streaming", output)
+        self.assertIn("off", output)
+        self.assertIn("1.25", output)
+        self.assertIn("Conn 3", output)
+
+    def test_add_source_falls_back_to_add_command(self):
+        dashboard = Dashboard()
+        calls = []
+
+        def handler(command, payload=None):
+            calls.append((command, payload))
+            return command == "add"
+
+        dashboard.set_command_handler(handler)
+        self.assertTrue(dashboard.handle_key("a"))
+        self.assertEqual(calls, [("add_source", None), ("add", None)])
+
+    def test_add_source_prompts_when_handler_needs_source(self):
+        dashboard = Dashboard()
+        calls = []
+
+        def handler(command, payload=None):
+            calls.append((command, payload))
+            return command == "add" and isinstance(payload, str) and payload
+
+        dashboard.set_command_handler(handler)
+        dashboard._prompt_source = lambda: "magnet:?xt=urn:btih:abc"
+        self.assertTrue(dashboard.handle_key("a"))
+        self.assertEqual(
+            calls,
+            [
+                ("add_source", None),
+                ("add", None),
+                ("add", "magnet:?xt=urn:btih:abc"),
+            ],
+        )
+
+    def test_non_tty_without_snapshot_does_not_fail(self):
+        dashboard = Dashboard()
+        dashboard.console = Console(
+            file=io.StringIO(), width=80, color_system=None, force_terminal=False
+        )
+        dashboard.render()
+        self.assertTrue(dashboard.handle_key("h"))
+        self.assertTrue(dashboard.handle_key("a"))
+        self.assertTrue(dashboard.handle_key(" "))
+        stream = io.StringIO()
+        dashboard.console = Console(
+            file=stream, width=120, color_system=None, force_terminal=False
+        )
+        dashboard.console.print(dashboard.render())
+        self.assertIn("Starting...", stream.getvalue())
+        self.assertIn("Help (press h to close)", stream.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+
+class BEP52TorrentTest(unittest.TestCase):
+    def _make_v2_torrent(self, tmp, data, piece_length=16384):
+        # Two 16KiB blocks data -> two leaves -> root.
+        leaves = [
+            hashlib.sha256(data[i:i + BLOCK_SIZE_V2_TEST]).digest()
+            for i in range(0, len(data), BLOCK_SIZE_V2_TEST)
+        ]
+        while len(leaves) % 2:
+            leaves.append(bytes(32))
+        root = hashlib.sha256(leaves[0] + leaves[1]).digest()
+        piece_layer = b"".join(leaves)
+        name = b"v2.bin"
+        info = {
+            b"name": name,
+            b"piece length": piece_length,
+            b"meta version": 2,
+            b"file tree": {
+                name: {
+                    b"": {
+                        b"length": len(data),
+                        b"pieces root": root,
+                    }
+                }
+            },
+        }
+        torrent = {
+            b"info": info,
+            b"piece layers": {root: piece_layer},
+            b"announce": b"http://tracker.example/announce",
+        }
+        path = os.path.join(tmp, "v2.torrent")
+        with open(path, "wb") as f:
+            f.write(bencodepy.encode(torrent))
+        return path, root, info
+
+    def test_parse_v2_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = os.urandom(BLOCK_SIZE_V2_TEST * 2)
+            path, root, info = self._make_v2_torrent(tmp, data)
+            parsed = parse_torrent(path)
+            self.assertEqual(parsed["meta_version"], 2)
+            self.assertFalse(parsed["hybrid"])
+            self.assertEqual(len(parsed["info_hash"]), 20)
+            self.assertEqual(len(parsed["info_hash_v2"]), 32)
+            self.assertEqual(parsed["info_hash_v2_truncated"], parsed["info_hash"])
+            self.assertEqual(parsed["piece_layers"][root], b"".join(
+                hashlib.sha256(data[i:i + BLOCK_SIZE_V2_TEST]).digest()
+                for i in range(0, len(data), BLOCK_SIZE_V2_TEST)
+            ))
+            self.assertEqual(parsed["length"], len(data))
+
+    def test_parse_hybrid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = os.urandom(BLOCK_SIZE_V2_TEST * 2)
+            path, root, info = self._make_v2_torrent(tmp, data)
+            # add v1 fields describing same data
+            piece_length = info[b"piece length"]
+            info[b"pieces"] = b"".join(
+                hashlib.sha1(data[i:i + piece_length]).digest()
+                for i in range(0, len(data), piece_length)
+            )
+            info[b"length"] = len(data)
+            with open(path, "wb") as f:
+                f.write(bencodepy.encode({
+                    b"info": info,
+                    b"piece layers": {root: b"".join(
+                        hashlib.sha256(data[i:i + BLOCK_SIZE_V2_TEST]).digest()
+                        for i in range(0, len(data), BLOCK_SIZE_V2_TEST)
+                    )},
+                    b"announce": b"http://tracker.example/announce",
+                }))
+            parsed = parse_torrent(path)
+            self.assertTrue(parsed["hybrid"])
+            self.assertEqual(len(parsed["info_hash_v1"]), 20)
+            self.assertEqual(len(parsed["info_hash_v2"]), 32)
+            self.assertEqual(parsed["info_hash"], parsed["info_hash_v1"])
+
+    def test_build_v2_piece_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = os.urandom(BLOCK_SIZE_V2_TEST * 2)
+            path, root, _ = self._make_v2_torrent(tmp, data)
+            parsed = parse_torrent(path)
+            hashes, total, padding = build_v2_piece_hashes(parsed)
+            # piece_length is 16KiB, so 32KiB of data covers two pieces.
+            self.assertEqual(total, 2)
+            self.assertEqual(padding, set())
+            self.assertEqual(len(hashes), 64)
+            self.assertEqual(hashes, b"".join(
+                hashlib.sha256(data[i:i + BLOCK_SIZE_V2_TEST]).digest()
+                for i in range(0, len(data), BLOCK_SIZE_V2_TEST)
+            ))
+
+
+BLOCK_SIZE_V2_TEST = 16384
+
+
+class BEP52MerkleTest(unittest.TestCase):
+    def test_validate_piece_layers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = os.urandom(BLOCK_SIZE_V2_TEST * 2)
+            path, root, info = BEP52TorrentTest._make_v2_torrent(self, tmp, data)
+            parsed = parse_torrent(path)
+            ok, err = validate_piece_layers(parsed)
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+
+    def test_v2_metadata_hash_matches(self):
+        data = b"test metadata"
+        h = TorrentHandler.__new__(TorrentHandler)
+        h.info_hash = hashlib.sha256(data).digest()[:20]
+        h.info_hash_v2 = hashlib.sha256(data).digest()
+        self.assertTrue(h._metadata_hash_matches(data))
+        self.assertFalse(h._metadata_hash_matches(b"other"))
+
+    def test_hybrid_layout_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = os.urandom(BLOCK_SIZE_V2_TEST * 2)
+            path, root, _info = BEP52TorrentTest._make_v2_torrent(self, tmp, data)
+            parsed = parse_torrent(path)
+            ok, err = validate_hybrid_layout(parsed)
+            self.assertTrue(ok, err)
+
+    def test_merkle_root_and_proofs(self):
+        from storage import merkle_root_and_proofs, validate_v2_hashes_proof
+        data = os.urandom(BLOCK_SIZE_V2_TEST * 2)
+        root, piece_layer, layers = merkle_root_and_proofs(data, BLOCK_SIZE_V2_TEST)
+        self.assertEqual(len(root), 32)
+        self.assertEqual(len(piece_layer), 2)
+        self.assertEqual(piece_layer[0], hashlib.sha256(data[:BLOCK_SIZE_V2_TEST]).digest())
+
+    def test_hash_request_reject_message_format(self):
+        # Verify the BEP-52 message IDs are handled without crashing.
+        # We build a minimal handler-like object.
+        class DummyPM:
+            def has_piece(self, i): return False
+        class DummyHandler:
+            torrent_info = {"meta_version": 1}
+            pm = DummyPM()
+        # No network; just ensure methods exist and return None/reject cleanly.
+        from peerconnection import PeerConnection
+        pc = PeerConnection.__new__(PeerConnection)
+        pc.handler = DummyHandler()
+        pc.sent = []
+        pc.send = lambda msg: pc.sent.append(msg)
+        # hash request payload: root(32)+base(4)+index(4)+length(4)+proof(4)
+        payload = (b"\x00" * 32) + struct.pack(">IIII", 0, 0, 2, 0)
+        pc._handle_hash_request(payload)
+        self.assertEqual(len(pc.sent), 1)
+        msg = pc.sent[0]
+        msg_len = struct.unpack(">I", msg[:4])[0]
+        self.assertEqual(msg[4], 23)  # reject
+        self.assertEqual(msg_len, 1 + 1 + len(payload))
+
+
+
+class UTPProtocolTest(unittest.TestCase):
+    def test_listener_accept_and_data(self):
+        import socket as _socket
+        import threading
+        from utp import UTPConnection, UTPListener, UTPSocketAdapter
+
+        listener = UTPListener(host='127.0.0.1', port=0).start()
+        client_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        client_sock.bind(('127.0.0.1', 0))
+        client_conn = UTPConnection(client_sock, ('127.0.0.1', listener.port))
+        client_conn.max_window = 1024 * 1024
+
+        result = {}
+        def client_side():
+            ok = client_conn.connect(timeout=2.0)
+            result['ok'] = ok
+            if ok:
+                UTPSocketAdapter(client_conn, timeout=2.0).sendall(b'utp-listener')
+        t = threading.Thread(target=client_side, daemon=True)
+        t.start()
+
+        server = listener.accept(timeout=2.0)
+        if server is not None:
+            server.settimeout(2.0)
+            payload = server.recv(len(b'utp-listener'))
+        else:
+            payload = b''
+        t.join(timeout=2.0)
+        listener.stop()
+        client_sock.close()
+        self.assertTrue(result.get('ok'))
+        self.assertEqual(payload, b'utp-listener')
+
+    def test_loopback_adapter(self):
+        # Prove the uTP transport can carry bytes over UDP loopback.
+        import socket as _socket
+        import threading
+        from utp import UTPConnection, UTPSocketAdapter
+        server_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        server_sock.bind(('127.0.0.1', 0))
+        server_port = server_sock.getsockname()[1]
+        client_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        client_sock.bind(('127.0.0.1', 0))
+        client_port = client_sock.getsockname()[1]
+
+        server_conn = UTPConnection(server_sock, ('127.0.0.1', client_port), conn_id_recv=2001, conn_id_send=2000)
+        client_conn = UTPConnection(client_sock, ('127.0.0.1', server_port), conn_id_recv=2000, conn_id_send=2001)
+
+        # Manually establish connected state for deterministic test.
+        server_conn.state = UTPConnection.STATE_CONNECTED
+        client_conn.state = UTPConnection.STATE_CONNECTED
+        server_conn.seq_nr = 1
+        server_conn.ack_nr = 0
+        server_conn.max_window = 1024 * 1024
+        client_conn.seq_nr = 1
+        client_conn.ack_nr = 0
+        client_conn.max_window = 1024 * 1024
+
+        payload = b'hello-utp' * 20
+        def sender():
+            UTPSocketAdapter(client_conn, timeout=2.0).sendall(payload)
+        t = threading.Thread(target=sender, daemon=True)
+        t.start()
+        received = b''
+        adapter = UTPSocketAdapter(server_conn, timeout=2.0)
+        deadline = time.time() + 2.0
+        while len(received) < len(payload) and time.time() < deadline:
+            chunk = adapter.recv(len(payload) - len(received))
+            if chunk:
+                received += chunk
+        t.join(timeout=1.0)
+        server_sock.close()
+        client_sock.close()
+        self.assertEqual(received, payload)
+
+    def test_packet_roundtrip(self):
+        pkt = UTPPacket(
+            type=4,
+            connection_id=0x1234,
+            timestamp_us=0x11223344,
+            timestamp_diff_us=0x55667788,
+            wnd_size=65535,
+            seq_nr=1,
+            ack_nr=0,
+            payload=b"hello",
+        )
+        raw = pkt.pack()
+        self.assertEqual(len(raw), 25)
+        out = UTPPacket.unpack(raw)
+        self.assertEqual(out.type, 4)
+        self.assertEqual(out.connection_id, 0x1234)
+        self.assertEqual(out.payload, b"hello")
+        self.assertEqual(out.seq_nr, 1)
+
+    def test_selective_ack(self):
+        encoded = encode_selective_ack([2, 5, 10])
+        self.assertEqual(len(encoded) % 4, 0)
+        acked = decode_selective_ack(encoded, 100)
+        self.assertEqual(acked, {102, 105, 110})
+
+    def test_v2_hash_request_roundtrip(self):
+        import io
+        from peerconnection import PeerConnection
+        from storage import merkle_root_and_proofs, build_v2_merkle_proof
+
+        data = os.urandom(BLOCK_SIZE_V2_TEST * 2)
+        root, piece_layer, layers = merkle_root_and_proofs(data, BLOCK_SIZE_V2_TEST)
+        hashes, proof_hashes, err = build_v2_merkle_proof(
+            file_data=data,
+            piece_length=BLOCK_SIZE_V2_TEST,
+            base_layer=0,
+            index=0,
+            length=2,
+            proof_layers=1,
+        )
+        self.assertIsNone(err)
+
+        pc = PeerConnection.__new__(PeerConnection)
+        pc.pending_hash_requests = {}
+        pc._hash_request_seq = 0
+        pc.sent = []
+        pc.send = lambda msg: pc.sent.append(msg)
+        self.assertTrue(pc._send_hash_request(root, 0, 0, 2, 1))
+        req = pc.sent[0]
+        payload = req[5:]
+        self.assertEqual(payload[:32], root)
+        self.assertEqual(struct.unpack(">IIII", payload[32:48]), (0, 0, 2, 1))
+
+        from storage import validate_v2_hashes_proof
+        ok, err = validate_v2_hashes_proof(
+            root, 0, 0, 2, 1, proof_hashes, hashes,
+            piece_length=BLOCK_SIZE_V2_TEST, expected_piece_count=2,
+        )
+        self.assertTrue(ok, err)
+
+    def test_packet_header_layout(self):
+        pkt = UTPPacket(type=0, version=1, connection_id=0xFFFF,
+                        seq_nr=0xFFFF, ack_nr=0x1234)
+        raw = pkt.pack()
+        # type/version must be high nibble/low nibble of first byte
+        self.assertEqual(raw[0], 0x01)
+        self.assertEqual(raw[1], 0)
+        out = UTPPacket.unpack(raw)
+        self.assertEqual(out.version, 1)
+        self.assertEqual(out.connection_id, 0xFFFF)

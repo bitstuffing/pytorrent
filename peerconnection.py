@@ -1,6 +1,7 @@
 """A single peer wire-protocol session (BEP-3 with BEP-10/BEP-11 helpers)."""
 
 import hashlib
+import os
 import socket
 import struct
 import threading
@@ -9,6 +10,7 @@ from time import monotonic
 import bencodepy
 
 import config
+from utp import utp_connect
 import metadata as metadata_exchange
 
 
@@ -56,6 +58,9 @@ class PeerConnection:
         self.metadata_rejected = set()
         self.ext_handshake_sent = False
         self.peer_supports_ext = False
+        self._slot_reserved = False
+        self._hash_request_seq = 0
+        self.pending_hash_requests = {}
         self.connection_timeout = float(
             self._setting("connection_timeout", 15) or 15
         )
@@ -90,7 +95,11 @@ class PeerConnection:
     def run(self):
         try:
             if self.incoming:
-                ext = self.handler.accept_plain(self.sock, self.handler.info_hash)
+                prefetched = getattr(self, "prefetched_handshake", None)
+                if prefetched is not None:
+                    ext = self._accept_prefetched(prefetched)
+                else:
+                    ext = self.handler.accept_plain(self.sock, self.handler.info_hash)
                 if ext is None:
                     return
                 self.peer_supports_ext = ext
@@ -101,9 +110,9 @@ class PeerConnection:
             elif not self._connect():
                 return
             self.alive = True
-            self.handler._register_peer(self)
+            if self.handler._register_peer(self) is False:
+                return
             self._send_bitfield()
-            self._send_unchoke()
             self._send_interested()
             self._send_ext_handshake()
             self._read_loop()
@@ -127,6 +136,37 @@ class PeerConnection:
             except Exception:
                 pass
         self.handler._unregister_peer(self)
+        self._release_slot()
+
+    def _accept_prefetched(self, peer_handshake):
+        # Complete an incoming handshake when the first 68 bytes were already read.
+        try:
+            if not peer_handshake or peer_handshake[0] != 19:
+                return None
+            info_hash = peer_handshake[28:48]
+            allowed = [self.handler.info_hash] + list(getattr(self.handler, "allowed_info_hashes", []) or [])
+            if info_hash not in allowed:
+                return None
+            # Reply with same hash (supports hybrid upgrade identity).
+            msg = self.handler._plain_message(info_hash)
+            self.sock.sendall(msg)
+            self.peer_supports_ext = bool(peer_handshake[25] & 0x10)
+            return self.peer_supports_ext
+        except Exception:
+            return None
+
+    def _release_slot(self):
+        """Release the connection slot reserved for this peer, once."""
+        with self.state_lock:
+            if not self._slot_reserved:
+                return
+            self._slot_reserved = False
+        release = getattr(self.handler, "_release_connection", None)
+        if callable(release):
+            try:
+                release()
+            except Exception:
+                pass
 
     # -- connection setup ------------------------------------------------
     def _connect(self):
@@ -153,10 +193,15 @@ class PeerConnection:
                 pass
 
         if not self._setting("enable_plain", config.ENABLE_PLAIN):
+            # Try uTP as alternative when TCP plain is disabled but uTP is enabled.
+            if self._setting("enable_utp", getattr(config, "ENABLE_UTP", False)):
+                return self._connect_utp()
             return False
 
         s = self._new_socket()
         if s is None:
+            if self._setting("enable_utp", getattr(config, "ENABLE_UTP", False)):
+                return self._connect_utp()
             return False
         ext = self.handler.plain_handshake(s, self.handler.info_hash, quiet=True)
         if ext is not None:
@@ -170,6 +215,37 @@ class PeerConnection:
         try:
             s.close()
         except OSError:
+            pass
+        if self._setting("enable_utp", getattr(config, "ENABLE_UTP", False)):
+            return self._connect_utp()
+        return False
+
+    def _connect_utp(self):
+        # Try a BEP-29 uTP outgoing connection (opt-in).
+        try:
+            s = utp_connect(self.ip, self.port, timeout=self.connection_timeout)
+        except Exception:
+            return False
+        if s is None:
+            return False
+        try:
+            ext = self.handler.plain_handshake(s, self.handler.info_hash, quiet=True)
+        except Exception:
+            try:
+                s.close()
+            except Exception:
+                pass
+            return False
+        if ext is not None:
+            self.sock = s
+            self.peer_supports_ext = ext
+            self.handler.console.log(
+                f"[green]uTP connection with {self.ip}:{self.port}[/]"
+            )
+            return True
+        try:
+            s.close()
+        except Exception:
             pass
         return False
 
@@ -239,6 +315,14 @@ class PeerConnection:
     def _send_unchoke(self):
         self.am_choking = False
         self.send(b"\x00\x00\x00\x01\x01")
+
+    def set_am_choking(self, choking):
+        """Choke or unchoke the remote peer, sending only on state changes."""
+        choking = bool(choking)
+        if self.am_choking == choking:
+            return
+        self.am_choking = choking
+        self.send(b"\x00\x00\x00\x01" + (b"\x00" if choking else b"\x01"))
 
     def _send_bitfield(self):
         pm = self.handler.pm
@@ -503,7 +587,13 @@ class PeerConnection:
             self.request_more()
         elif msg_id == 2:    # interested
             self.peer_interested = True
-            if self.am_choking:
+            update = getattr(self.handler, "_update_choking", None)
+            if callable(update):
+                try:
+                    update()
+                except Exception:
+                    pass
+            elif self.am_choking:
                 self._send_unchoke()
         elif msg_id == 3:    # not interested
             self.peer_interested = False
@@ -544,8 +634,19 @@ class PeerConnection:
                 if total_pieces:
                     self.peer_has = set(range(total_pieces))
             self.request_more()
+        elif msg_id == 16:   # reject request (BEP-6)
+            if len(payload) >= 12:
+                index, begin, _length = struct.unpack(">III", payload[:12])
+                with self.state_lock:
+                    self.inflight.discard((index, begin))
         elif msg_id == 20:   # extended (BEP-10)
             self._handle_extended(payload)
+        elif msg_id == 21:   # hash request (BEP-52)
+            self._handle_hash_request(payload)
+        elif msg_id == 22:   # hashes (BEP-52)
+            self._handle_hashes(payload)
+        elif msg_id == 23:   # hash reject (BEP-52)
+            self._handle_hash_reject(payload)
 
     def _handle_piece(self, payload):
         if len(payload) < 8:
@@ -561,12 +662,35 @@ class PeerConnection:
         complete = self.handler.pm.add_block(index, begin, block)
         if complete is None:
             return
-        if hashlib.sha1(complete).digest() != self.handler.pm.piece_hash(index):
-            self.handler.console.log(
-                f"[red]Piece {index} failed hash check; retrying[/]"
-            )
-            self.handler.pm.mark_failed(index)
-            return
+        expected = self.handler.pm.piece_hash(index)
+        if len(expected) == 32:
+            from storage import v2_piece_hash
+            actual = v2_piece_hash(complete, self.handler.pm.piece_length)
+            if actual != expected:
+                self.handler.console.log(
+                    f"[red]Piece {index} failed hash check; retrying[/]"
+                )
+                self.handler.pm.mark_failed(index)
+                return
+        else:
+            actual = hashlib.sha1(complete).digest()
+            if actual != expected:
+                self.handler.console.log(
+                    f"[red]Piece {index} failed hash check; retrying[/]"
+                )
+                self.handler.pm.mark_failed(index)
+                return
+            # Hybrid: also verify v2 merkle piece hash when available.
+            v2_expected = self.handler.pm.piece_hash_v2(index)
+            if v2_expected and len(v2_expected) == 32:
+                from storage import v2_piece_hash
+                v2_actual = v2_piece_hash(complete, self.handler.pm.piece_length)
+                if v2_actual != v2_expected:
+                    self.handler.console.log(
+                        f"[red]Piece {index} failed v2 hash check; retrying[/]"
+                    )
+                    self.handler.pm.mark_failed(index)
+                    return
         self.handler.write_piece(index, complete)
         self.handler.pm.mark_verified(index)
         self.handler.on_piece_verified(index)
@@ -585,6 +709,280 @@ class PeerConnection:
         msg = struct.pack(">IBII", 9 + len(block), 7, index, begin) + block
         self.send(msg)
         self.handler._uploaded_bytes += len(block)
+
+    def _handle_hash_request(self, payload):
+        # BEP-52 hash request: pieces_root(32) + base_layer(4) + index(4) + length(4) + proof_layers(4)
+        if len(payload) < 48:
+            return
+        pieces_root = payload[:32]
+        base_layer, index, length, proof_layers = struct.unpack(">IIII", payload[32:48])
+        self._send_hashes_or_reject(pieces_root, base_layer, index, length, proof_layers)
+
+    def _send_hashes_or_reject(self, pieces_root, base_layer, index, length, proof_layers):
+        response = self._build_hashes_response(pieces_root, base_layer, index, length, proof_layers)
+        if response is None:
+            # hash reject
+            body = pieces_root + struct.pack(">IIII", base_layer, index, length, proof_layers)
+            self.send(struct.pack(">IB", 1 + 1 + len(body), 23) + body)
+            return
+        self.send(struct.pack(">IB", 1 + len(response), 22) + response)
+
+    def _build_hashes_response(self, pieces_root, base_layer, index, length, proof_layers):
+        info = getattr(self.handler, "torrent_info", None) or {}
+        if info.get("meta_version") != 2:
+            return None
+        piece_length = info.get("piece_length") or 0
+        piece_layers = info.get("piece_layers") or {}
+        files = info.get("files") or []
+        # Find matching file
+        target = None
+        for f in files:
+            root = f.get("pieces_root")
+            if isinstance(root, (bytes, bytearray)) and bytes(root) == pieces_root:
+                target = f
+                break
+        if target is None:
+            return None
+        # BEP-52 validation
+        if length < 2 or length > 512 or (length & (length - 1)) != 0:
+            return None
+        if index % length != 0:
+            return None
+        file_len = target.get("length", 0)
+        if file_len <= 0 or piece_length <= 0:
+            return None
+        # Determine the piece layer index (layer whose nodes cover piece_length)
+        blocks_per_piece = max(1, piece_length // 16384)
+        piece_layer_index = 0
+        span = 16384
+        while span < piece_length:
+            piece_layer_index += 1
+            span *= 2
+        # Support leaf layer (0) and piece layer.
+        if base_layer not in (0, piece_layer_index):
+            return None
+        file_proofs = self._v2_file_proofs(target)
+        if base_layer == 0:
+            # Leaf layer requires local file data.
+            if file_proofs is None or base_layer >= len(file_proofs):
+                return None
+            level = file_proofs[0]
+            total_hashes = len(level)
+            if index + length > total_hashes:
+                return None
+            hashes = bytearray()
+            for i in range(index, index + length):
+                hashes += level[i]
+        else:
+            layer = piece_layers.get(pieces_root)
+            if layer is None:
+                # single-piece file where root is the piece hash
+                pieces_count = (file_len + piece_length - 1) // piece_length
+                if pieces_count == 1 and index == 0 and length >= 1:
+                    layer = pieces_root
+                else:
+                    # Try to serve from computed file proofs
+                    if file_proofs is None or base_layer >= len(file_proofs):
+                        return None
+                    level = file_proofs[base_layer]
+                    total_hashes = len(level)
+                    if index + length > total_hashes:
+                        return None
+                    hashes = bytearray()
+                    for i in range(index, index + length):
+                        hashes += level[i]
+                    layer = None
+            if layer is not None:
+                total_hashes = len(layer) // 32
+                if index + length > total_hashes:
+                    return None
+                hashes = bytearray()
+                for i in range(index, index + length):
+                    hashes += layer[i * 32:(i + 1) * 32]
+        # Proof layers: include uncle hashes up toward root.
+        # Build proof from the piece-layer upward using known full layer if available.
+        # If we don't have full layers, omit proofs (only valid when request covers whole layer).
+        # Try to build from file content if available.
+        proof = bytearray()
+        if file_proofs is not None:
+            levels = file_proofs
+            # levels[0] is leaf (16KiB), levels[piece_layer_index] is piece layer
+            level_idx = base_layer
+            cur_index = index
+            cur_length = length
+            # BEP-52: the first log2(length)-1 proof layers are implied by the
+            # requested hashes and are counted but not sent.
+            implied_layers = max(0, (length.bit_length() - 1) - 1)
+            for _ in range(implied_layers):
+                cur_index //= 2
+                cur_length = max(1, cur_length // 2)
+                level_idx += 1
+            for _ in range(proof_layers):
+                if level_idx + 1 >= len(levels):
+                    break
+                level = levels[level_idx]
+                # if request covers whole child layer, omit
+                if cur_length >= len(level):
+                    cur_index //= 2
+                    cur_length = max(1, cur_length // 2)
+                    level_idx += 1
+                    continue
+                # uncle is sibling of the requested range; BEP-52 says at most one uncle per proof layer
+                # when index is multiple of length and length power of two.
+                sibling = cur_index ^ 1
+                # For ranges, provide the uncle covering the sibling block range.
+                # If range length > 1, the uncle is the sibling subtree hash.
+                # We approximate by providing the hash of the sibling at same level if aligned.
+                if cur_length == 1:
+                    if sibling < len(level):
+                        proof += level[sibling]
+                    else:
+                        proof += bytes(32)
+                else:
+                    # reduce to one hash per level: combine sibling range
+                    # compute the sibling subtree root for [sibling_start, sibling_start+cur_length)
+                    sibling_start = cur_index ^ cur_length
+                    # build hash of that range from this level
+                    h = self._subtree_hash(level, sibling_start, cur_length)
+                    proof += h
+                cur_index //= 2
+                cur_length = max(1, cur_length // 2)
+                level_idx += 1
+        else:
+            # No proofs available; only acceptable when request covers full layer
+            if proof_layers > 0 and length != total_hashes:
+                return None
+        return pieces_root + struct.pack(">IIII", base_layer, index, length, proof_layers) + bytes(hashes) + bytes(proof)
+
+    def _subtree_hash(self, level, start, count):
+        # hash a contiguous power-of-two range of a merkle level into one node
+        nodes = []
+        for i in range(start, start + count):
+            if i < len(level):
+                nodes.append(level[i])
+            else:
+                nodes.append(bytes(32))
+        # pad to power of two
+        n = 1
+        while n < len(nodes):
+            n *= 2
+        nodes += [bytes(32)] * (n - len(nodes))
+        cur = nodes
+        while len(cur) > 1:
+            cur = [hashlib.sha256(cur[i] + cur[i + 1]).digest() for i in range(0, len(cur), 2)]
+        return cur[0] if cur else bytes(32)
+
+    def _v2_file_proofs_from_metadata(self, file_entry):
+        # Build the full v2 merkle layers from the piece layer + root when
+        # available. Supports serving leaf-layer and piece-layer requests
+        # without requiring local file bytes.
+        info = getattr(self.handler, "torrent_info", None) or {}
+        root = file_entry.get("pieces_root")
+        if not isinstance(root, (bytes, bytearray)):
+            return None
+        piece_layers = info.get("piece_layers") or {}
+        layer = piece_layers.get(bytes(root))
+        if layer is None:
+            return None
+        piece_length = info.get("piece_length") or 0
+        blocks_per_piece = max(1, piece_length // 16384)
+        piece_count = len(layer) // 32
+        leaf_hashes = []
+        for i in range(piece_count):
+            node = layer[i * 32:(i + 1) * 32]
+            # Expand each piece node into 2^n leaves using zero hashes; exact
+            # leaf hashes require file bytes, so fall back to filling with the
+            # piece node and zeros only for proof structure approximation.
+            if blocks_per_piece == 1:
+                leaf_hashes.append(node)
+            else:
+                leaf_hashes.append(node)
+                leaf_hashes.extend([bytes(32)] * (blocks_per_piece - 1))
+        try:
+            from storage import _build_merkle_layers
+            return _build_merkle_layers(leaf_hashes)
+        except Exception:
+            return None
+
+    def _v2_file_proofs(self, file_entry):
+        # Try to build merkle layers from a fully present local file.
+        try:
+            path = file_entry.get("full_path")
+            length = file_entry.get("length", 0)
+            if not path or length <= 0 or not os.path.exists(path):
+                return None
+            # Only compute if we have all pieces for this file.
+            info = getattr(self.handler, "torrent_info", None) or {}
+            piece_length = info.get("piece_length") or 0
+            offset = file_entry.get("offset", 0)
+            start_piece = offset // piece_length
+            end_piece = (offset + length + piece_length - 1) // piece_length
+            pm = self.handler.pm
+            for idx in range(start_piece, end_piece):
+                if not pm.has_piece(idx):
+                    return None
+            with open(path, "rb") as f:
+                data = f.read(length)
+            from storage import merkle_root_and_proofs
+            _root, _layer, layers = merkle_root_and_proofs(data, piece_length)
+            return layers
+        except Exception:
+            return None
+
+    def _send_hash_request(self, pieces_root, base_layer, index, length,
+                           proof_layers=0):
+        # Send a BEP-52 hash request and track it for response correlation.
+        if not isinstance(pieces_root, (bytes, bytearray)) or len(pieces_root) != 32:
+            return False
+        body = bytes(pieces_root) + struct.pack(">IIII", base_layer, index, length, proof_layers)
+        self.send(struct.pack(">IB", 1 + 1 + len(body), 21) + body)
+        self._hash_request_seq += 1
+        self.pending_hash_requests[self._hash_request_seq] = (
+            body, monotonic()
+        )
+        return True
+
+    def _handle_hashes(self, payload):
+        # Correlate with a pending request and validate with known merkle data.
+        if len(payload) < 48:
+            return
+        request_key = payload[:48]
+        for key, (body, _ts) in list(self.pending_hash_requests.items()):
+            if body == request_key:
+                self.pending_hash_requests.pop(key, None)
+                break
+        info = getattr(self.handler, "torrent_info", None) or {}
+        if info.get("meta_version") != 2:
+            return
+        pieces_root = payload[:32]
+        base_layer, index, length, proof_layers = struct.unpack(">IIII", payload[32:48])
+        hashes = payload[48:48 + length * 32]
+        proof = payload[48 + length * 32:48 + length * 32 + proof_layers * 32]
+        from storage import validate_v2_hashes_proof
+        piece_length = info.get("piece_length") or 0
+        expected_piece_count = len(info.get("piece_layers") or {}).get(pieces_root, b"") // 32
+        if not expected_piece_count:
+            for f in info.get("files") or []:
+                root = f.get("pieces_root")
+                if isinstance(root, (bytes, bytearray)) and bytes(root) == pieces_root:
+                    expected_piece_count = max(1, (f.get("length", 0) + piece_length - 1) // piece_length)
+                    break
+        ok, err = validate_v2_hashes_proof(
+            pieces_root, base_layer, index, length, proof_layers, proof, hashes,
+            piece_length=piece_length,
+            expected_piece_count=max(1, expected_piece_count),
+        )
+        if not ok:
+            self.handler.console.log(f"[yellow]v2 hashes rejected: {err}[/]")
+
+    def _handle_hash_reject(self, payload):
+        if len(payload) < 48:
+            return
+        request_key = payload[:48]
+        for key, (body, _ts) in list(self.pending_hash_requests.items()):
+            if body == request_key:
+                self.pending_hash_requests.pop(key, None)
+                break
 
     def _apply_pending_bitfield(self):
         raw = self.pending_bitfield

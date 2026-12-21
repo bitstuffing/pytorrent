@@ -1,5 +1,7 @@
 """Terminal dashboard used by the PyTorrent CLI and handlers."""
 
+import math
+import sys
 import threading
 from collections import deque
 from datetime import datetime
@@ -24,6 +26,8 @@ _STATE_STYLES = {
 KEY_COMMANDS = {
     "q": "quit",
     "Q": "quit",
+    "h": "toggle_help",
+    "H": "toggle_help",
     "d": "toggle_details",
     "D": "toggle_details",
     "s": "toggle_settings",
@@ -32,6 +36,13 @@ KEY_COMMANDS = {
     "\x1b[B": "select_next",
     "k": "select_prev",
     "\x1b[A": "select_prev",
+    "a": "add_source",
+    "A": "add_source",
+    "o": "toggle_sequential",
+    "O": "toggle_sequential",
+    "w": "save_session",
+    "W": "save_session",
+    " ": "toggle_pause",
     "p": "pause",
     "P": "pause",
     "r": "resume",
@@ -45,8 +56,27 @@ KEY_COMMANDS = {
 }
 
 KEY_HELP = (
-    "q quit | d details | s settings | j/k select | p pause | r resume | "
-    "x remove | [ download rate | ] upload rate | c connections | t starved"
+    "q quit | h help | d details | s settings | j/k select | a add source | "
+    "o sequential | w save session/settings | space pause/resume | "
+    "p pause | r resume | x remove | [ download rate | ] upload rate | "
+    "c connections | t starved"
+)
+
+KEY_HELP_ROWS = (
+    ("q", "Quit"),
+    ("j / k", "Select next / previous download (also arrow keys)"),
+    ("d", "Toggle the selected-torrent details panel"),
+    ("s", "Toggle the settings and limits panel"),
+    ("h", "Toggle this help panel"),
+    ("a", "Add a torrent path or magnet URI at runtime"),
+    ("o", "Toggle sequential piece order for the selected download"),
+    ("w", "Save the session and current settings"),
+    ("space", "Pause or resume the selected download"),
+    ("p / r", "Pause / resume the selected download"),
+    ("x", "Remove the selected download"),
+    ("[ / ]", "Set the global download / upload limit in KiB/s"),
+    ("c", "Set the maximum total connections"),
+    ("t", "Set the peer-starved re-announce interval in seconds"),
 )
 
 
@@ -140,6 +170,120 @@ def _shorten(value, limit):
     if len(text) <= limit:
         return text
     return text[: limit - 1] + "\u2026"
+
+
+def _as_bool(value, default=False):
+    """Coerce common boolean-ish snapshot values without raising."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "enabled", "sequential"):
+        return True
+    if text in ("0", "false", "no", "off", "disabled", "normal"):
+        return False
+    return default
+
+
+def format_ratio(value):
+    """Format a share ratio with two decimals, or '--' when unavailable."""
+    number = _as_float(value)
+    if number is None or not math.isfinite(number) or number < 0:
+        return "--"
+    return f"{number:.2f}"
+
+
+def _snapshot_mode(snapshot, download_id):
+    """Return the torrent's piece-order mode from top-level snapshot fields."""
+    if not isinstance(snapshot, dict):
+        return None
+    modes = snapshot.get("modes")
+    if isinstance(modes, dict):
+        for key in (download_id, str(download_id)):
+            candidate = modes.get(key)
+            if candidate not in (None, ""):
+                return str(candidate)
+    selected_id = snapshot.get("selected_id")
+    if selected_id is not None and str(selected_id) == str(download_id):
+        mode = snapshot.get("mode")
+        if mode not in (None, ""):
+            return str(mode)
+    return None
+
+
+def _snapshot_sequential(snapshot, download_id, mode=None):
+    """Return the sequential flag from top-level snapshot fields."""
+    if not isinstance(snapshot, dict):
+        return None
+    if mode is not None:
+        return str(mode).strip().lower() == "sequential"
+    selected_id = snapshot.get("selected_id")
+    if "sequential" in snapshot and (
+        selected_id is None or str(selected_id) == str(download_id)
+    ):
+        return _as_bool(snapshot.get("sequential"))
+    return None
+
+
+def _snapshot_ratio(snapshot):
+    """Return the formatted aggregate share ratio from the snapshot."""
+    if isinstance(snapshot, dict) and snapshot.get("ratio") is not None:
+        return format_ratio(snapshot.get("ratio"))
+    return None
+
+
+def _format_limit(label, value, unit="", zero_text="unlimited"):
+    number = _as_float(value)
+    if number is None:
+        return f"{label} {value}"
+    if number <= 0 and zero_text is not None:
+        return f"{label} {zero_text}"
+    if unit:
+        return f"{label} {int(number) if number == int(number) else number} {unit}"
+    return f"{label} {int(number) if number == int(number) else number}"
+
+
+def _settings_limit_line(settings):
+    """Build a compact limits summary from the settings snapshot."""
+    if not isinstance(settings, dict):
+        return ""
+    parts = []
+    if "download_rate_limit_kbps" in settings:
+        parts.append(
+            _format_limit("Down", settings.get("download_rate_limit_kbps"), "KiB/s")
+        )
+    if "upload_rate_limit_kbps" in settings:
+        parts.append(
+            _format_limit("Up", settings.get("upload_rate_limit_kbps"), "KiB/s")
+        )
+    if "ratio_limit" in settings:
+        number = _as_float(settings.get("ratio_limit"))
+        if number is not None and number > 0:
+            parts.append(f"Ratio limit {format_ratio(number)}")
+        else:
+            parts.append("Ratio limit unlimited")
+    if "seed_time_limit" in settings:
+        number = _as_float(settings.get("seed_time_limit"))
+        if number is not None and number > 0:
+            parts.append(f"Seed time limit {format_elapsed(number)}")
+        else:
+            parts.append("Seed time limit unlimited")
+    if "max_total_connections" in settings:
+        parts.append(f"Max conn {settings.get('max_total_connections')}")
+    if "max_connections_per_torrent" in settings:
+        parts.append(
+            f"Per torrent {settings.get('max_connections_per_torrent')}"
+        )
+    if "upload_slots" in settings:
+        parts.append(f"Upload slots {settings.get('upload_slots')}")
+    if "optimistic_unchoke_interval" in settings:
+        parts.append(
+            f"Optimistic {settings.get('optimistic_unchoke_interval')}s"
+        )
+    return " | ".join(parts)
 
 
 def _is_fetching_metadata(state):
@@ -248,6 +392,7 @@ class Dashboard:
         self._selected_id = None
         self._show_details = True
         self._show_settings = False
+        self._show_help = False
 
     def set_status_provider(self, provider):
         self._status_provider = provider
@@ -292,7 +437,7 @@ class Dashboard:
             lines = [Text("No logs yet.", style="dim")]
         return Panel(Group(*lines), title="Logs", border_style="blue")
 
-    def _render_summary(self, stats):
+    def _render_summary(self, stats, ratio=None, connections=None):
         stats = stats or {}
         line = Text()
 
@@ -309,6 +454,12 @@ class Dashboard:
         add("Up", format_rate(stats.get("upload_rate")), "yellow")
         add("Downloaded", format_bytes(stats.get("downloaded")))
         add("Uploaded", format_bytes(stats.get("uploaded")))
+        if ratio is None:
+            ratio = stats.get("ratio")
+        if ratio is not None:
+            add("Ratio", format_ratio(ratio), "cyan")
+        if connections is not None:
+            add("Conn", connections, "bold")
         add("Elapsed", format_elapsed(stats.get("elapsed_seconds")))
         return Panel(line, title="PyTorrent", border_style="cyan", padding=(0, 1))
 
@@ -374,7 +525,7 @@ class Dashboard:
             padding=(0, 1),
         )
 
-    def _render_details(self, download):
+    def _render_details(self, download, snapshot=None):
         state = str(download.get("state") or "?")
         error = str(download.get("error") or "")
         fields = [
@@ -393,6 +544,37 @@ class Dashboard:
             ("Plain", str(download.get("plain") or "-"), ""),
             ("Error", error if error else "-", "red" if error else "dim"),
         ]
+        mode = _snapshot_mode(snapshot, download.get("id"))
+        if mode is None:
+            entry_mode = download.get("mode")
+            if entry_mode not in (None, ""):
+                mode = str(entry_mode)
+            elif "sequential" in download:
+                mode = (
+                    "Sequential"
+                    if _as_bool(download.get("sequential"))
+                    else "Streaming"
+                )
+        sequential = _snapshot_sequential(snapshot, download.get("id"), mode)
+        if sequential is None and "sequential" in download:
+            sequential = _as_bool(download.get("sequential"))
+        ratio = _snapshot_ratio(snapshot)
+        if ratio is None and download.get("ratio") is not None:
+            ratio = format_ratio(download.get("ratio"))
+        if mode is not None:
+            fields.append(("Mode", mode, "cyan"))
+        if sequential is not None:
+            fields.append(
+                (
+                    "Sequential",
+                    "on" if sequential else "off",
+                    "green" if sequential else "dim",
+                )
+            )
+        if ratio is not None:
+            fields.append(("Ratio", ratio, "cyan"))
+        if download.get("selected_file") is not None:
+            fields.append(("File", str(download.get("selected_file")), ""))
         table = Table.grid(padding=(0, 1), expand=True)
         table.add_column(style="dim", no_wrap=True)
         table.add_column(overflow="ellipsis", no_wrap=True)
@@ -411,6 +593,7 @@ class Dashboard:
 
     def _render_settings(self, settings):
         settings = settings or {}
+        limits = _settings_limit_line(settings)
         if not settings:
             body = Text("No settings available.", style="dim")
         else:
@@ -428,7 +611,22 @@ class Dashboard:
                     row.append(Text(""))
                 table.add_row(*row)
             body = table
+        if limits:
+            body = Group(Text(limits, style="bold"), body)
         return Panel(body, title="Settings", border_style="magenta", padding=(0, 1))
+
+    def _render_help(self):
+        table = Table.grid(padding=(0, 1), expand=True)
+        table.add_column(style="bold cyan", no_wrap=True, min_width=8)
+        table.add_column(overflow="ellipsis")
+        for key, description in KEY_HELP_ROWS:
+            table.add_row(Text(key), Text(description))
+        return Panel(
+            table,
+            title="Help (press h to close)",
+            border_style="yellow",
+            padding=(0, 1),
+        )
 
     def _selected_download(self, downloads):
         for download in downloads:
@@ -469,38 +667,54 @@ class Dashboard:
         self._downloads = downloads
         self._update_selection(snapshot, downloads)
         parts = [
-            self._render_summary(snapshot.get("global")),
+            self._render_summary(
+                snapshot.get("global"),
+                ratio=snapshot.get("ratio"),
+                connections=snapshot.get("connections"),
+            ),
             self._render_downloads(downloads),
         ]
         if self._show_details:
             selected = self._selected_download(downloads)
             if selected is not None:
-                parts.append(self._render_details(selected))
+                parts.append(self._render_details(selected, snapshot))
         if self._show_settings:
             parts.append(self._render_settings(snapshot.get("settings")))
+        if self._show_help:
+            parts.append(self._render_help())
         parts.append(self._render_logs())
         return Group(*parts)
 
     def render(self):
         provider = self._status_provider
         if provider is None:
-            return Group(
+            parts = [
                 Panel(Text("Starting...", style="dim"), title="Status"),
-                self._render_logs(),
-            )
+            ]
+            if self._show_help:
+                parts.append(self._render_help())
+            parts.append(self._render_logs())
+            return Group(*parts)
         try:
             data = provider()
         except Exception as exc:
-            return Group(
+            parts = [
                 Panel(Text(f"Status error: {exc}", style="red"), title="Status"),
-                self._render_logs(),
-            )
+            ]
+            if self._show_help:
+                parts.append(self._render_help())
+            parts.append(self._render_logs())
+            return Group(*parts)
         if _is_snapshot(data):
             return self._render_snapshot(data)
         status = data if data is not None else Panel(
             Text("Starting...", style="dim"), title="Status"
         )
-        return Group(status, self._render_logs())
+        parts = [status]
+        if self._show_help:
+            parts.append(self._render_help())
+        parts.append(self._render_logs())
+        return Group(*parts)
 
     def refresh(self):
         self._refresh()
@@ -528,11 +742,35 @@ class Dashboard:
     def _emit(self, command, payload=None):
         handler = self._command_handler
         if handler is None:
-            return
+            return None
         try:
-            handler(command, payload)
+            return handler(command, payload)
         except Exception as exc:
             self.log(f"[red]Command {command} failed: {exc}[/]")
+            return False
+
+    def _selected_state(self):
+        selected = self._selected_download(self._downloads)
+        if not isinstance(selected, dict):
+            return None
+        return str(selected.get("state") or "")
+
+    def _prompt_source(self):
+        """Prompt for a torrent path or magnet URI on an interactive terminal."""
+        try:
+            if not sys.stdin or not sys.stdin.isatty():
+                return None
+        except Exception:
+            return None
+        try:
+            value = self.console.input("Torrent path or magnet URI: ")
+        except Exception:
+            try:
+                value = input("Torrent path or magnet URI: ")
+            except (EOFError, KeyboardInterrupt, OSError):
+                return None
+        value = str(value or "").strip()
+        return value or None
 
     def handle_key(self, char):
         """Handle a single key or escape sequence without blocking."""
@@ -547,6 +785,33 @@ class Dashboard:
             self._show_details = not self._show_details
         elif command == "toggle_settings":
             self._show_settings = not self._show_settings
+        elif command == "toggle_help":
+            self._show_help = not self._show_help
+        elif command == "toggle_pause":
+            state = self._selected_state()
+            command = "resume" if state == "Paused" else "pause"
+            self._emit(command, self._selected_id)
+            self._refresh()
+            return True
+        elif command == "toggle_sequential":
+            self._emit(command, self._selected_id)
+            self._refresh()
+            return True
+        elif command == "save_session":
+            self._emit("save_session", None)
+            self._emit("save_settings", None)
+            self._refresh()
+            return True
+        elif command == "add_source":
+            result = self._emit("add_source", None)
+            if result is False:
+                result = self._emit("add", None)
+            if result is False:
+                source = self._prompt_source()
+                if source is not None:
+                    self._emit("add", source)
+            self._refresh()
+            return True
         payload = (
             self._selected_id if command in ("pause", "resume", "remove") else None
         )
